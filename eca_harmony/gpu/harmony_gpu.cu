@@ -127,13 +127,13 @@ __global__ void k_tsum(const float* Tt, const int* tbatch, float* W, int ntiles,
     atomicAdd(&W[(size_t)tbatch[tile] * Kd + x], Tt[(size_t)tile * Kd + x]);
 }
 
-// One warp per cell, 32 cells per CUDA block. On entry R holds the dot
+// One warp per cell, a few cells per CUDA block (see sgrid). On entry R holds the dot
 // products z.y; on exit the soft assignments
 // R = softmax((2/sigma)(z.y - 1) + L[batch]). The exponents are taken relative
 // to the cell's largest one, so that the largest term is exp(0) and a row
 // cannot underflow to all zeros when sigma is small. Optionally writes the per-cell
 // k-means and entropy terms of the objective. Also accumulates the column
-// sums of the new R per (block of cells, batch) into O: the 32 cells of a CUDA
+// sums of the new R per (block of cells, batch) into O: the cells of a CUDA
 // block usually share one key (cells are sorted by batch inside a block of
 // cells), so they are summed in shared memory and flushed once. Padding rows
 // (lab -1) get zeros and count for nothing.
@@ -582,7 +582,11 @@ inline double now() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 inline dim3 wgrid(long long n) { return dim3((unsigned)((n * 32 + 255) / 256)); }  // warp per row, 256 threads
-inline dim3 sgrid(long long n) { return dim3((unsigned)((n + 31) / 32)); }         // k_softmax: 32 cells per block
+// k_softmax: SOFTMAX_THREADS / 32 cells per block. With 8 cells the kernel is 30%
+// faster than with 32 (2.5 -> 1.7 ms per million cells; 4 cells: 2.3 ms): fewer
+// warps contend for the block's column sums in shared memory.
+const int SOFTMAX_THREADS = 256;
+inline dim3 sgrid(long long n) { return dim3((unsigned)((n * 32 + SOFTMAX_THREADS - 1) / SOFTMAX_THREADS)); }
 inline dim3 tgrid(long long n) { return dim3((unsigned)((n + 127) / 128)); }       // thread per item, 128 threads
 
 const float ONE = 1.f, ZERO = 0.f, NEG1 = -1.f;
@@ -622,8 +626,8 @@ inline void rows_from(int h16, const void* src, const int* si, D* dst, const int
 }
 inline void softmax(void* R, const float* L, const int* lab, float* okm, float* oen, float* O, int n, int K,
                     int B, int bs, float c, int useL, int want) {
-    if (G.h16) k_softmax<__half><<<sgrid(n), 1024, K * sizeof(float)>>>((__half*)R, L, lab, okm, oen, O, n, K, B, bs, c, useL, want);
-    else k_softmax<float><<<sgrid(n), 1024, K * sizeof(float)>>>((float*)R, L, lab, okm, oen, O, n, K, B, bs, c, useL, want);
+    if (G.h16) k_softmax<__half><<<sgrid(n), SOFTMAX_THREADS, K * sizeof(float)>>>((__half*)R, L, lab, okm, oen, O, n, K, B, bs, c, useL, want);
+    else k_softmax<float><<<sgrid(n), SOFTMAX_THREADS, K * sizeof(float)>>>((float*)R, L, lab, okm, oen, O, n, K, B, bs, c, useL, want);
 }
 
 // 1 if half-precision storage is usable on the current device: tensor cores
