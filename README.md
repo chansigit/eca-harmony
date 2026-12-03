@@ -1,9 +1,82 @@
-# brisc-harmony
+# eca-harmony
 
-A standalone copy of the [Harmony](https://github.com/immunogenomics/harmony)
-batch-correction code from [brisc](https://github.com/briscverse/brisc)
-(MIT license, © Michael Wainberg and Keon Arbabi). The upstream commit is
-recorded in `UPSTREAM_COMMIT`.
+Fast [Harmony](https://github.com/immunogenomics/harmony) batch correction
+(the Harmony2 model) on a matrix of principal components, in three
+implementations:
+
+- `brisc_harmony.harmonize`: the Harmony code of
+  [brisc](https://github.com/briscverse/brisc) (MIT license, © Michael Wainberg
+  and Keon Arbabi) as a standalone function. The upstream commit is recorded
+  in `UPSTREAM_COMMIT`.
+- `brisc_harmony.harmonize_fast`: a second CPU implementation with a
+  sequential memory layout.
+- `gpu/harmony_gpu.py`: a CUDA implementation taking NumPy, CuPy or PyTorch
+  arrays.
+
+The Python package is still called `brisc_harmony`.
+
+## Results at a glance
+
+All numbers are for the Harmony step alone, on 50 precomputed PCs with 100
+clusters and every method's default settings (`theta=2`, `sigma=0.1`, ridge
+penalty `lambda = 0.2 * E[batch, cluster]` as in Harmony2, convergence at a
+1% change of the objective, at most 10 iterations). Every run converged, in 3
+to 5 iterations, except where noted. Machine: i9-10900X (10 cores), RTX 3090
+(24 GB). Time is the best of the calls after the first one in a process, one
+process per run, never two at once.
+
+Five real datasets (PCs, batch and cell-type labels from the datasets
+themselves):
+
+| dataset | cells | batches | harmonypy 2.1.0 | `harmonize` (brisc) | `harmonize_fast` | GPU | rapids-singlecell 0.18.1 |
+|---|---|---|---|---|---|---|---|
+| dkd | 39k | 11 | 0.81 s | 173 ms | 43 ms | 5.9 ms | 94 ms |
+| gtex_v9 | 208k | 15 | 2.03 s | 554 ms | 192 ms | 19.6 ms | 263 ms |
+| hypomap | 384k | 24 | 3.06 s | 560 ms | 214 ms | 20.5 ms | 412 ms |
+| immune_cell_atlas | 325k | 12 | 2.53 s | 513 ms | 217 ms | 22.0 ms | 352 ms |
+| mouse_pancreas_atlas | 291k | 56 | 3.93 s (not converged) | 503 ms | 168 ms | 19.8 ms | 342 ms |
+
+Peak memory beyond the input array, same runs (host memory for the CPU
+methods, GPU memory for the GPU methods, which take and return CuPy arrays):
+
+| dataset | input | `harmonize` (brisc) | `harmonize_fast` | GPU | rapids-singlecell |
+|---|---|---|---|---|---|
+| dkd | 7 MiB | 47 MiB | 55 MiB | 72 MiB | 68 MiB |
+| gtex_v9 | 40 MiB | 184 MiB | 176 MiB | 286 MiB | 298 MiB |
+| hypomap | 73 MiB | 311 MiB | 298 MiB | 516 MiB | 684 MiB |
+| immune_cell_atlas | 62 MiB | 269 MiB | 255 MiB | 438 MiB | 460 MiB |
+| mouse_pancreas_atlas | 55 MiB | 245 MiB | 241 MiB | 400 MiB | 388 MiB |
+
+Integration quality is the same for all of them within seed-to-seed noise
+(batch mixing, cell-type purity and macro-averaged purity of the 30 nearest
+neighbours on 30,000 sampled cells; hypomap, for example: 0.113 / 0.982 /
+0.830). The exception is harmonypy on mouse_pancreas_atlas, which stopped at
+10 iterations with a lower purity (0.970 against 0.979). harmonypy was run
+once per dataset; its memory was not measured.
+
+Larger inputs are synthetic: the hypomap PCs resampled with noise and extra
+batch shifts, 480 batches. They show speed and memory, not integration
+quality on a real atlas of that size.
+
+| cells | `harmonize` (brisc) | `harmonize_fast` | GPU | rapids-singlecell |
+|---|---|---|---|---|
+| 1M | 2.40 s | 0.57 s | 0.09 s | 0.77 s |
+| 10M | 22.8 s | 4.6 s | 0.62 s | 3.27 s |
+| 16M | | | | 5.41 s |
+| 24M | | | 1.9 s | |
+| 32M | | | 2.5 s | |
+| 40M | | | 2.9 s | |
+
+GPU memory of the library itself is about 340 bytes per cell (plus a fixed
+1.2 GB of scratch above 2M cells); 40M cells corrected in place use 24.4 of
+the card's 24.6 GB. The 24M-40M figures are first calls, including
+allocation; rapids-singlecell was not tried beyond 16M. The first GPU call in
+a process takes about 0.24 s more (CUDA start-up).
+
+`harmonize_fast` and the GPU version store their two working arrays in half
+precision by default, where the hardware supports it; see below for what
+that changes (the result moves by 0.02-0.2%, against 1.3-5.9% between two
+seeds).
 
 Synced with upstream through 6e43e6a (2026-12-02): the soft assignments are
 computed relative to each cell's largest exponent, so that a row can no longer
@@ -11,9 +84,9 @@ underflow to all zeros (NaN output) when `sigma` is small, here in all three
 implementations; `kmeans.pyx` is upstream's current file (k-means|| fixes for
 duplicate cells and large inputs); negative seeds are accepted.
 
-It is a multithreaded Cython/OpenMP implementation of Harmony2, with a k-means
-initialization. It takes a NumPy PC matrix and batch labels. It does not need
-brisc's `SingleCell`, polars, h5py or any other brisc dependency.
+`harmonize` is a multithreaded Cython/OpenMP implementation of Harmony2, with
+a k-means initialization. It takes a NumPy PC matrix and batch labels. It does
+not need brisc's `SingleCell`, polars, h5py or any other brisc dependency.
 
 ## Install
 
