@@ -5,6 +5,12 @@ batch-correction code from [brisc](https://github.com/briscverse/brisc)
 (MIT license, © Michael Wainberg and Keon Arbabi). The upstream commit is
 recorded in `UPSTREAM_COMMIT`.
 
+Synced with upstream through 6e43e6a (2026-12-02): the soft assignments are
+computed relative to each cell's largest exponent, so that a row can no longer
+underflow to all zeros (NaN output) when `sigma` is small, here in all three
+implementations; `kmeans.pyx` is upstream's current file (k-means|| fixes for
+duplicate cells and large inputs); negative seeds are accepted.
+
 It is a multithreaded Cython/OpenMP implementation of Harmony2, with a k-means
 initialization. It takes a NumPy PC matrix and batch labels. It does not need
 brisc's `SingleCell`, polars, h5py or any other brisc dependency.
@@ -228,9 +234,41 @@ rapids-singlecell is 0.18.1, `harmonize()` with its defaults (Harmony2,
 | synthetic | 16M | 1.39 s | 2.20 s | 5.41 s |
 
 Batch mixing and cell-type purity agree between the three to within seed
-noise. The same 10M cells take about 33 s with the CPU version (20 threads,
-brisc defaults; measured on a busy machine). Timings on this card vary by
-about 10% from run to run (it clocks down when warm).
+noise. Timings on this card vary by about 10% from run to run (it clocks down
+when warm). The table was measured with float32 storage, before the
+half-precision option below existed.
+
+#### Half-precision storage (`precision=`)
+
+The two big working arrays, the normalised PCs and the cells x clusters soft
+assignments, can be kept as float16. The matrix products then run on the
+tensor cores (accumulating in float32); the input, the corrections and the
+output stay float32. `precision='auto'` (the default) uses it where
+`half_precision_supported()` says the GPU can (compute capability >= 7.0 and a
+cuBLAS that accepts the products), else float32; `'half'` / `'float32'` force
+one. bfloat16 was measured too: the same speed as float16 on this card, with
+three bits less mantissa, so it is not used.
+
+| 10M cells, arrays on the GPU | float32 | half |
+|---|---|---|
+| time, scratch for all cells | 0.80 s | 0.62 s |
+| time, `correction_chunk=2**21` | 0.85 s | 0.68 s |
+| library memory, `correction_chunk=2**21` | 758 B/cell | 458 B/cell |
+| batch mixing / purity / macro purity | 0.4411 / 0.9807 / 0.8117 | 0.4411 / 0.9807 / 0.8117 |
+
+On the five real datasets the three metrics are unchanged to the fourth
+decimal (5 seeds each) and the embedding moves by 0.03-0.1%, against 1.4-6.7%
+between two seeds. Largest runs on the 24 GB card (synthetic data, 480
+batches, first call, including allocation):
+
+| cells | float32 | half |
+|---|---|---|
+| 24M, corrected in place on the GPU | 2.3 s | 1.9 s |
+| 32M, in place | out of memory | 2.5 s |
+| 40M, in place | out of memory | 2.9 s (24.4 of 24.6 GB in use) |
+| 24M, NumPy in and out | 3.9 s | 3.5 s |
+| 32M, NumPy in and out | out of memory | 4.3 s |
+| 40M, NumPy in and out | out of memory | 5.4 s |
 
 Things to know:
 
@@ -241,11 +279,13 @@ Things to know:
 - If CuPy or PyTorch wheels have already loaded their own CUDA libraries, the
   wrapper loads the rest of that same set before the library, so that cuBLAS
   and cuSOLVER do not come from two different CUDA releases.
-- GPU memory at 50 PCs and 100 clusters: about 640 bytes per cell (840 with
-  NumPy input), plus the caller's own arrays. When there is room for another
-  600 bytes per cell the correction step uses it and is 10-15% faster;
-  otherwise it works in chunks of 2**21 cells (`correction_chunk=` forces a
-  chunk size). 16M cells fit in 24 GB with input and output on the GPU.
+- GPU memory at 50 PCs and 100 clusters: about 340 bytes per cell with
+  half-precision storage, 640 with float32 (200 more with NumPy input), plus
+  the caller's own arrays. When there is room for another 600 bytes per cell
+  the correction step uses it and is 10-15% faster; otherwise it works in
+  chunks of 2**21 cells (`correction_chunk=` forces a chunk size).
+- With half-precision storage two runs with the same seed differ by ~2e-5
+  relative (float32: ~1e-7).
 - After the first Harmony iteration the soft cluster assignments are carried
   over to the next one (as in the original Harmony) instead of being
   recomputed from the centroids (as in brisc). Same metrics, one pass over

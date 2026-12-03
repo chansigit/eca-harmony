@@ -330,7 +330,7 @@ def harmony(const float[:, ::1] PCs,
     cdef float *sp
     cdef float *op
     cdef float *qp
-    cdef float a, e, error_sum, entropy_sum, log_theta
+    cdef float a, e, error_sum, entropy_sum, log_theta, max_exponent
     cdef float[:, :, ::1] \
         O_slab = <float[:num_slabs, :num_batches, :num_clusters]> \
             O_slab_buffer.data(), \
@@ -436,10 +436,18 @@ def harmony(const float[:, ::1] PCs,
                             O_slab[slab, batch_label, j] = 0
                     for i in range(end_row - start_row):
                         k = batch_order[start_row + i]
+                        # Subtract the cell's largest exponent rather than
+                        # `2 / sigma` (as brisc does since 2026-12): the
+                        # largest term is then exp(0), so the row cannot
+                        # underflow to all zeros when `sigma` is small
+                        max_exponent = distances[thread_index, i, 0]
+                        for j in range(1, num_clusters):
+                            max_exponent = max(max_exponent,
+                                               distances[thread_index, i, j])
                         norm = 0
                         for j in range(num_clusters):
                             Rij = exp(distances[thread_index, i, j] -
-                                      two_over_sigma)
+                                      max_exponent)
                             R[k, j] = Rij
                             norm = norm + Rij
                         norm = <float> 1 / norm
@@ -678,12 +686,19 @@ def harmony(const float[:, ::1] PCs,
                                 rp = &R[k, 0]
                                 sp = &R_sums[chunk_index, 0]
                                 op = &delta_O[chunk_index, batch_label, 0]
+                                # Shift by the cell's largest exponent (see
+                                # the initialization above); the objective
+                                # terms below do not depend on the shift
+                                max_exponent = dp[0] + lp[0]
+                                for j in range(1, num_clusters):
+                                    max_exponent = max(max_exponent,
+                                                       dp[j] + lp[j])
                                 norm = 0
                                 if compute_objective:
                                     error_sum = 0
                                     entropy_sum = 0
                                     for j in range(num_clusters):
-                                        a = dp[j] - two_over_sigma + lp[j]
+                                        a = dp[j] - max_exponent + lp[j]
                                         e = exp(a)
                                         norm = norm + e
                                         error_sum = error_sum + e * (
@@ -697,7 +712,7 @@ def harmony(const float[:, ::1] PCs,
                                         entropy_sum * norm + log(norm)
                                 else:
                                     for j in range(num_clusters):
-                                        e = exp(dp[j] - two_over_sigma + lp[j])
+                                        e = exp(dp[j] - max_exponent + lp[j])
                                         norm = norm + e
                                         dp[j] = e
                                     norm = <float> 1 / norm
@@ -991,9 +1006,12 @@ def harmony(const float[:, ::1] PCs,
                                 k = batch_order[start_row + i]
                                 dp = &distances[thread_index, i, 0]
                                 rp = &R[k, 0]
+                                max_exponent = dp[0]
+                                for j in range(1, num_clusters):
+                                    max_exponent = max(max_exponent, dp[j])
                                 norm = 0
                                 for j in range(num_clusters):
-                                    e = exp(dp[j] - two_over_sigma)
+                                    e = exp(dp[j] - max_exponent)
                                     norm = norm + e
                                     dp[j] = e
                                 norm = <float> 1 / norm

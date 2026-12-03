@@ -294,3 +294,12 @@ def test_gpu_precision_and_io_paths():
                 d2 = dev.copy() if mod == 'cupy' else dev.clone()
                 harmonize_gpu(d2, codes, out=d2, correction_chunk=chunk, **kw)
                 assert rel(host(d2), ref) < tol
+
+
+def test_gpu_small_sigma_does_not_underflow():
+    from harmony_gpu import half_precision_supported
+    from test_harmony import _far_from_centroids
+    PCs, batch = _far_from_centroids()
+    for precision in ['float32'] + (['half'] if half_precision_supported() else []):
+        Z = harmonize_gpu(PCs, batch, sigma=0.005, num_clusters=3, precision=precision)
+        assert np.isfinite(Z).all()

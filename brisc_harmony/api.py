@@ -59,6 +59,11 @@ def _check_float(value: Any, name: str, *, lower: float,
     return value
 
 
+def _signed64(seed: int) -> int:
+    """Any integer seed as a signed 64-bit value (what `kmeans()` takes)."""
+    return (seed + 2**63) % 2**64 - 2**63
+
+
 def _physical_cores() -> int:
     """Number of physical cores (Linux; elsewhere the logical CPU count)."""
     try:
@@ -209,7 +214,8 @@ def harmonize_fast(PCs: np.ndarray,
             num_cells_per_cluster=np.empty(num_clusters, dtype=np.uint32),
             cell_norms=np.array([], dtype=np.float32), kmeans_barbar=False,
             num_init_iterations=5, num_kmeans_iterations=num_kmeans_iterations,
-            tolerance=kmeans_tolerance, oversampling_factor=1, seed=seed,
+            tolerance=kmeans_tolerance, oversampling_factor=1,
+            seed=_signed64(seed),
             chunk_size=min(4096, num_sampled), is_mac=sys.platform == 'darwin',
             num_threads=min(num_threads, num_sampled))
         if kmeans_iterations & 1:
@@ -405,7 +411,7 @@ def harmonize(PCs: np.ndarray,
             num_init_iterations=num_init_iterations,
             num_kmeans_iterations=num_kmeans_iterations,
             tolerance=kmeans_tolerance,
-            oversampling_factor=oversampling_factor, seed=seed,
+            oversampling_factor=oversampling_factor, seed=_signed64(seed),
             chunk_size=chunk_size_kmeans, is_mac=is_mac,
             num_threads=num_threads)
     if iterations_until_convergence & 1:
@@ -423,7 +429,8 @@ def harmonize(PCs: np.ndarray,
                 early_stopping=early_stopping,
                 clustering_tolerance=clustering_tolerance, theta=theta,
                 tau=tau, alpha=alpha, sigma=sigma,
-                chunk_size=chunk_size_Harmony, seed=seed, verbose=verbose,
+                chunk_size=chunk_size_Harmony, seed=seed % 2**64,
+                verbose=verbose,
                 num_threads=num_threads,
                 online_Y=bool(update_Y_per_block))
     return Z

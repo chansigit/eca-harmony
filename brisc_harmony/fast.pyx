@@ -157,7 +157,7 @@ def run(const float[:, ::1] P, float[:, ::1] Z, float[:, ::1] R,
     cdef int i, j, k, b, q, t, s, e, n, s0, e0, nch, ci, it = 0, phase, want, \
         conv = 0, final = 0, ch, r0, r1, bb, ntasks, nparts, tk, sg, rows, part, \
         last_part, nseg, last, hi
-    cdef float norm, inv, a, x, ks, es, kms, ens, tot, lam, f, o, ex, cs_k, v, beta
+    cdef float norm, inv, a, x, ks, es, kms, ens, tot, lam, f, o, ex, cs_k, v, beta, mx
     cdef double obj = 0, prev = 0, dkm, den, ddiv, tl = omp_get_wtime(), tn
     cdef float* r
     cdef float* l
@@ -320,12 +320,19 @@ def run(const float[:, ::1] P, float[:, ::1] Z, float[:, ::1] R,
                                 r = rb + <size_t> (i - s) * K
                                 l = &Lg[bb, 0]
                                 op = &Oacc[t, bb, 0]
+                                # exponents relative to the cell's largest one
+                                # (not to 2 / sigma): the largest term is exp(0),
+                                # so a row cannot underflow to all zeros when
+                                # sigma is small; the objective terms are the same
+                                mx = r[0] + l[0]
+                                for j in range(1, K):
+                                    mx = max(mx, r[j] + l[j])
                                 norm = 0
                                 if want:
                                     ks = 0
                                     es = 0
                                     for j in range(K):
-                                        a = r[j] - c + l[j]
+                                        a = r[j] - mx + l[j]
                                         x = exp(a)
                                         norm = norm + x
                                         ks = ks + x * (c - r[j])
@@ -336,7 +343,7 @@ def run(const float[:, ::1] P, float[:, ::1] Z, float[:, ::1] R,
                                     ens = ens + es * inv - log(norm)
                                 else:
                                     for j in range(K):
-                                        x = exp(r[j] - c + l[j])
+                                        x = exp(r[j] - mx + l[j])
                                         norm = norm + x
                                         r[j] = x
                                     inv = <float> 1 / norm

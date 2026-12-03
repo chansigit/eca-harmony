@@ -41,6 +41,7 @@
 #include <vector>
 
 #define WSUM(v) for (int o_ = 16; o_ > 0; o_ >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o_);
+#define WMAX(v) for (int o_ = 16; o_ > 0; o_ >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o_));
 
 // ---------------------------------------------------------------- kernels
 
@@ -87,7 +88,9 @@ __global__ void k_rows_to_half(const float* src, __half* dst, const int* didx, i
 
 // One warp per cell, 32 cells per CUDA block. On entry R holds the dot
 // products z.y; on exit the soft assignments
-// R = softmax((2/sigma)(z.y - 1) + L[batch]). Optionally writes the per-cell
+// R = softmax((2/sigma)(z.y - 1) + L[batch]). The exponents are taken relative
+// to the cell's largest one, so that the largest term is exp(0) and a row
+// cannot underflow to all zeros when sigma is small. Optionally writes the per-cell
 // k-means and entropy terms of the objective. Also accumulates the column
 // sums of the new R per (block of cells, batch) into O: the 32 cells of a CUDA
 // block usually share one key (cells are sorted by batch inside a block of
@@ -107,11 +110,13 @@ __global__ void k_softmax(T* R, const float* L, const int* lab, float* okm, floa
         const float* l = useL ? L + (size_t)lab[i] * K : nullptr;
         int key = (i / bs) * B + lab[i];
         float* og = O + (size_t)key * K;
-        float s = 0, km = 0, en = 0, inv;
+        float s = 0, km = 0, en = 0, inv, m = -3.0e38f;
+        for (int j = lane; j < K; j += 32) m = fmaxf(m, c * (tof(r[j]) - 1.f) + (useL ? l[j] : 0.f));
+        WMAX(m)
         if (K <= 128) {  // at most 4 elements per lane: keep them in registers
             float e[4]; int q = 0;
             for (int j = lane; j < K; j += 32, q++) {
-                float d = tof(r[j]), a = c * (d - 1.f) + (useL ? l[j] : 0.f), x = __expf(a);
+                float d = tof(r[j]), a = c * (d - 1.f) + (useL ? l[j] : 0.f) - m, x = __expf(a);
                 e[q] = x; s += x; km += x * (1.f - d); en += x * a;
             }
             WSUM(s)
@@ -123,7 +128,7 @@ __global__ void k_softmax(T* R, const float* L, const int* lab, float* okm, floa
             }
         } else {
             for (int j = lane; j < K; j += 32) {
-                float d = tof(r[j]), a = c * (d - 1.f) + (useL ? l[j] : 0.f), x = __expf(a);
+                float d = tof(r[j]), a = c * (d - 1.f) + (useL ? l[j] : 0.f) - m, x = __expf(a);
                 put(&r[j], x); s += x; km += x * (1.f - d); en += x * a;
             }
             WSUM(s)

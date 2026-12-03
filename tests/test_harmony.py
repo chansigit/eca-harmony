@@ -181,3 +181,40 @@ def test_factorize_matches_unique():
         uniq, inv = np.unique(labels, return_inverse=True)
         codes, n = _factorize(labels)
         assert n == len(uniq) and np.array_equal(codes, inv) and codes.dtype == np.int32
+
+
+def _far_from_centroids(seed=0):
+    # eight cell types in orthogonal directions but only three clusters: most
+    # cells are far from every centroid, which with a small sigma used to
+    # underflow every exp() of a row and give NaN
+    rng = np.random.default_rng(seed)
+    n = 3000
+    celltype, batch = rng.integers(0, 8, n), rng.integers(0, 3, n)
+    PCs = (np.eye(8, 20, dtype=np.float32)[celltype] * 10 +
+           rng.normal(0, 1.0, (3, 20))[batch] + rng.normal(0, 0.5, (n, 20)))
+    return PCs.astype(np.float32), batch
+
+
+def test_small_sigma_does_not_underflow():
+    from brisc_harmony import harmonize_fast
+    PCs, batch = _far_from_centroids()
+    kw = dict(sigma=0.005, num_clusters=3, num_threads=4)
+    assert np.isfinite(harmonize(PCs, batch, **kw)).all()
+    assert np.isfinite(harmonize(PCs, batch, update_Y_per_block=True, **kw)).all()
+    assert np.isfinite(harmonize_fast(PCs, batch, **kw)).all()
+
+
+def test_negative_seed_and_kmeans_barbar_duplicates():
+    from brisc_harmony import harmonize_fast
+    PCs, batch, celltype = make_data()
+    for f in (harmonize, harmonize_fast):
+        Z = f(PCs, batch, seed=-7, num_threads=4)
+        assert np.isfinite(Z).all() and knn_purity(Z, celltype) > 0.95
+    # k-means|| on data with many exact duplicates (fixed upstream 2026-12)
+    dup = np.repeat(PCs[:300], 10, axis=0)
+    Z = harmonize(dup, np.tile(batch[:300], 10), kmeans_barbar=True, num_clusters=20,
+                  num_threads=4)
+    assert np.isfinite(Z).all()
+    with pytest.raises(ValueError):       # fewer distinct cells than clusters
+        harmonize(np.repeat(PCs[:5], 60, axis=0), np.arange(300) % 2, kmeans_barbar=True,
+                  num_clusters=10, num_threads=4)
