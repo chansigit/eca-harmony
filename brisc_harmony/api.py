@@ -1,0 +1,429 @@
+"""
+Standalone NumPy interface to brisc's Harmony implementation.
+
+This mirrors the argument handling of `brisc.SingleCell.harmonize()`
+(brisc/single_cell.py), minus the SingleCell/QC/obsm plumbing: it takes a
+matrix of PCs plus per-cell batch labels and returns the Harmony embedding.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+from typing import Any
+
+import numpy as np
+
+from .threadpoolctl import brisc_blas, threadpool_limits
+from .cyutils import NumaBuffer
+from .harmonize import harmony, normalize_rows
+from .kmeans import kmeans
+from . import fast as _fast
+
+__all__ = ['harmonize', 'harmonize_fast', 'numa_zeros']
+
+
+def numa_zeros(shape, dtype=np.float64, *, num_threads: int) -> np.ndarray:
+    """NUMA-aware drop-in replacement for `np.zeros()` (from brisc/utils.py)."""
+    dtype = np.dtype(dtype)
+    num_bytes = int(np.prod(shape)) * dtype.itemsize
+    return np.ndarray(shape, dtype=dtype,
+                      buffer=NumaBuffer(num_bytes, num_threads))
+
+
+def _check_int(value: Any, name: str, lower: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+        raise TypeError(f'{name} must be an integer, but has type '
+                        f'{type(value).__name__!r}')
+    if value < lower:
+        raise ValueError(f'{name} is {value:,}, but must be ≥ {lower:,}')
+    return int(value)
+
+
+def _check_float(value: Any, name: str, *, lower: float,
+                 lower_open: bool, upper: float | None = None,
+                 upper_open: bool = False) -> float:
+    if isinstance(value, bool) or \
+            not isinstance(value, (int, float, np.integer, np.floating)):
+        raise TypeError(f'{name} must be a number, but has type '
+                        f'{type(value).__name__!r}')
+    value = float(value)
+    if value < lower or (lower_open and value == lower) or \
+            (upper is not None and
+             (value > upper or (upper_open and value == upper))):
+        lo = '(' if lower_open else '['
+        hi = ')' if upper_open else ']'
+        raise ValueError(f'{name} is {value}, but must be in '
+                         f'{lo}{lower}, {upper if upper is not None else "∞"}'
+                         f'{hi}')
+    return value
+
+
+def _physical_cores() -> int:
+    """Number of physical cores (Linux; elsewhere the logical CPU count)."""
+    try:
+        cores = set()
+        for cpu in os.sched_getaffinity(0):
+            with open(f'/sys/devices/system/cpu/cpu{cpu}/topology/'
+                      f'thread_siblings_list') as f:
+                cores.add(f.read().strip())
+        return len(cores) or (os.cpu_count() or 1)
+    except (AttributeError, OSError):
+        return os.cpu_count() or 1
+
+
+def _factorize(labels: np.ndarray) -> tuple[np.ndarray, int]:
+    """
+    Labels -> codes 0, 1, 2, ... in sorted label order (what
+    `np.unique(labels, return_inverse=True)` gives), as a C-contiguous int32
+    array, plus the number of distinct labels. Integer labels spanning a small
+    range take a counting pass instead of a sort, which matters for millions
+    of cells (10M labels: 0.1 s instead of 2.5 s).
+    """
+    n = len(labels)
+    if n and labels.dtype.kind in 'iu':
+        lo, hi = int(labels.min()), int(labels.max())
+        if hi - lo < 4 * n + 1024:
+            shifted = (labels - lo).astype(np.intp, copy=False)
+            present = np.bincount(shifted, minlength=hi - lo + 1) > 0
+            codes = np.cumsum(present, dtype=np.int32) - 1
+            return np.ascontiguousarray(codes[shifted]), int(codes[-1]) + 1
+    uniq, codes = np.unique(labels, return_inverse=True)
+    return np.ascontiguousarray(codes.ravel(), dtype=np.int32), len(uniq)
+
+
+def harmonize_fast(PCs: np.ndarray,
+                   batch_labels: np.ndarray | list,
+                   *,
+                   num_clusters: int | None = None,
+                   max_iterations: int = 10,
+                   max_clustering_iterations: int = 2,
+                   block_proportion: float = 0.1,
+                   tolerance: float = 0.01,
+                   theta: float = 2,
+                   tau: float = 0,
+                   alpha: float = 0.2,
+                   sigma: float = 0.1,
+                   num_kmeans_iterations: int = 25,
+                   kmeans_tolerance: float = 1e-2,
+                   kmeans_sample: int | None = None,
+                   seed: int = 0,
+                   verbose: bool = False,
+                   return_info: bool = False,
+                   num_threads: int | None = -1):
+    """
+    The same Harmony model as `harmonize()`, in a second CPU implementation
+    laid out like the GPU version (see `fast.pyx`): the cells are physically
+    reordered once into random blocks sorted by batch, so that every pass
+    reads memory sequentially. Arguments and defaults match
+    `harmony_gpu.harmonize_gpu` (2 clustering iterations per Harmony
+    iteration, 10% blocks, centroids updated after every block, k-means
+    initialisation on a sample of 500 cells per cluster).
+
+    The embedding differs from `harmonize()`'s by about as much as a
+    different seed does. Needs one more (num_cells x num_PCs) float32 array
+    of memory than `harmonize()`. Results are repeatable for a given seed
+    and `num_threads`.
+
+    num_threads: -1 or None = one thread per physical core below two million
+    cells, all logical CPUs above.
+
+    Returns the (num_cells, num_PCs) float32 corrected embedding (and, with
+    `return_info`, a dict with the iteration counts).
+    """
+    PCs = np.ascontiguousarray(PCs, dtype=np.float32)
+    if PCs.ndim != 2:
+        raise ValueError(f'PCs must be 2D, but has {PCs.ndim} dimensions')
+    num_cells, num_PCs = PCs.shape
+    if num_cells >= 2**31 - 1:
+        raise ValueError('too many cells')
+    batch_labels = np.asarray(batch_labels)
+    if batch_labels.ndim != 1 or len(batch_labels) != num_cells:
+        raise ValueError(f'batch_labels must be 1D with length {num_cells:,} '
+                         f'(the number of rows of PCs)')
+    codes, num_batches = _factorize(batch_labels)
+    if num_clusters is None:
+        num_clusters = max(min(100, int(round(num_cells / 30))), 1)
+    num_clusters = _check_int(num_clusters, 'num_clusters', 1)
+    if num_clusters >= num_cells:
+        raise ValueError(f'num_clusters is {num_clusters:,}, but must be less '
+                         f'than the number of cells ({num_cells:,})')
+    max_iterations = _check_int(max_iterations, 'max_iterations', 1)
+    max_clustering_iterations = _check_int(max_clustering_iterations,
+                                           'max_clustering_iterations', 1)
+    num_kmeans_iterations = _check_int(num_kmeans_iterations,
+                                       'num_kmeans_iterations', 1)
+    block_proportion = _check_float(block_proportion, 'block_proportion',
+                                    lower=0, lower_open=True, upper=1)
+    tolerance = _check_float(tolerance, 'tolerance', lower=0, lower_open=True)
+    kmeans_tolerance = _check_float(kmeans_tolerance, 'kmeans_tolerance',
+                                    lower=0, lower_open=True)
+    theta = _check_float(theta, 'theta', lower=0, lower_open=False)
+    tau = _check_float(tau, 'tau', lower=0, lower_open=False)
+    alpha = _check_float(alpha, 'alpha', lower=0, lower_open=True, upper=1,
+                         upper_open=True)
+    sigma = _check_float(sigma, 'sigma', lower=0, lower_open=True)
+    seed = _check_int(seed, 'seed', -2**63)
+    if num_threads is None or num_threads == -1:
+        # Two threads per core only pay off once the data is far bigger than
+        # the cache (measured: 12% faster at 10M cells, 10-40% slower below 1M)
+        num_threads = os.cpu_count() or 1
+        if num_cells < 2_000_000:
+            num_threads = min(num_threads, _physical_cores())
+    else:
+        num_threads = _check_int(num_threads, 'num_threads', 1)
+    num_threads = min(num_threads, num_cells)
+    if num_threads > 64 and brisc_blas() == 'openblas':
+        num_threads = 64
+    block_size = max(1, min(num_cells,
+                            int(np.ceil(num_cells * block_proportion))))
+    if kmeans_sample is None:
+        kmeans_sample = 500 * num_clusters
+    kmeans_sample = _check_int(kmeans_sample, 'kmeans_sample', 0)
+
+    order = np.empty(num_cells, np.int32)
+    lab = np.empty(num_cells, np.int32)
+    P = np.empty((num_cells, num_PCs), np.float32)
+    Z = np.empty((num_cells, num_PCs), np.float32)
+    R = np.empty((num_cells, num_clusters), np.float32)
+    out = np.empty((num_cells, num_PCs), np.float32)
+    if _fast.prepare(PCs, codes, num_batches, block_size, seed % 2**64, order,
+                     lab, P, Z, num_threads):
+        raise ValueError('PCs contains NaN/infinite values or an all-zero row')
+
+    # k-means on every `step`-th cell of the block order: a random sample
+    # with every batch in proportion (the blocks are sorted by batch)
+    if kmeans_sample == 0 or kmeans_sample >= num_cells:
+        sample = Z
+    else:
+        step = num_cells // max(kmeans_sample, num_clusters + 1)
+        sample = np.ascontiguousarray(Z[::max(step, 1)])
+    num_sampled = len(sample)
+    Y = np.empty((num_clusters, num_PCs), dtype=np.float32)
+    Y_new = np.empty((num_clusters, num_PCs), dtype=np.float32)
+    with threadpool_limits(1, user_api=None if num_threads == 1 else 'blas'):
+        kmeans_iterations = kmeans(
+            X=sample,
+            cluster_labels=np.empty(num_sampled, dtype=np.uint32),
+            centroids=Y, centroids_new=Y_new,
+            num_cells_per_cluster=np.empty(num_clusters, dtype=np.uint32),
+            cell_norms=np.array([], dtype=np.float32), kmeans_barbar=False,
+            num_init_iterations=5, num_kmeans_iterations=num_kmeans_iterations,
+            tolerance=kmeans_tolerance, oversampling_factor=1, seed=seed,
+            chunk_size=min(4096, num_sampled), is_mac=sys.platform == 'darwin',
+            num_threads=min(num_threads, num_sampled))
+        if kmeans_iterations & 1:
+            Y = Y_new
+        Y = np.ascontiguousarray(Y)
+        timings = np.zeros(8)
+        iterations, converged = _fast.run(
+            P, Z, R, order, lab, Y, out, num_batches, block_size,
+            max_iterations, max_clustering_iterations, tolerance, theta, tau,
+            alpha, sigma, num_threads, bool(verbose), timings)
+    if return_info:
+        names = ('setup', 'penalty', 'clustering', 'fold', 'objective',
+                 'correction_sums', 'ridge', 'correction_apply')
+        return out, dict(iterations=iterations, converged=converged,
+                         kmeans_iterations=int(kmeans_iterations),
+                         seconds=dict(zip(names, timings.tolist())))
+    return out
+
+
+def harmonize(PCs: np.ndarray,
+              batch_labels: np.ndarray | list,
+              *,
+              num_clusters: int | None = None,
+              max_iterations: int | None = 10,
+              num_kmeans_iterations: int = 25,
+              kmeans_tolerance: float = 1e-2,
+              kmeans_barbar: bool = False,
+              num_init_iterations: int = 5,
+              oversampling_factor: float = 1,
+              chunk_size_kmeans: int | None = None,
+              max_clustering_iterations: int = 4,
+              block_proportion: float = 0.05,
+              tolerance: float = 0.01,
+              early_stopping: bool = False,
+              clustering_tolerance: float = 0.001,
+              theta: float = 2,
+              tau: float = 0,
+              alpha: float = 0.2,
+              sigma: float = 0.1,
+              chunk_size_Harmony: int | None = None,
+              update_Y_per_block: bool = False,
+              seed: int = 0,
+              verbose: bool = False,
+              num_threads: int | None = -1) -> np.ndarray:
+    """
+    Run Harmony (Korsunsky et al. 2019; Harmony2 variant) on a PC matrix.
+
+    Args:
+        PCs: a `(num_cells, num_PCs)` matrix of principal components. Will be
+             converted to C-contiguous float32 if it is not already.
+        batch_labels: length-`num_cells` batch label per cell (any dtype;
+                      labels are factorized internally).
+        num_clusters: number of Harmony clusters; default
+                      `clip(round(num_cells / 30), 1, 100)`.
+        max_iterations: max Harmony iterations; `None` = until convergence.
+        num_kmeans_iterations, kmeans_tolerance, kmeans_barbar,
+        num_init_iterations, oversampling_factor, chunk_size_kmeans:
+            settings for the k-means initialization of the centroids.
+        max_clustering_iterations: clustering iterations per Harmony iteration.
+        block_proportion: fraction of cells updated per block in clustering.
+        tolerance: relative objective tolerance for Harmony convergence.
+        early_stopping: whether to stop clustering early on convergence
+                        (requires `max_clustering_iterations >= 4`).
+        clustering_tolerance: relative tolerance for early stopping.
+        theta: diversity penalty weight.
+        tau: discounting of theta for small batches (0 = none).
+        alpha: ridge penalty for the correction (0 < alpha < 1).
+        sigma: entropy weight (soft-clustering bandwidth).
+        chunk_size_Harmony: cells per parallel chunk; must be a multiple of
+                            16. Default `min(max(256, ceil16(num_batches)),
+                            num_cells)`.
+        update_Y_per_block: [not in brisc] if `True`, update the centroids
+                            after every block of cells instead of once per
+                            clustering iteration. `R.T @ Z` is maintained
+                            exactly (no approximation); the centroids simply
+                            track the soft assignments more closely, so fewer
+                            `max_clustering_iterations` may be needed.
+        seed: random seed.
+        verbose: print the objective at each iteration.
+        num_threads: number of threads; -1 or `None` = all CPUs.
+
+    Returns:
+        A `(num_cells, num_PCs)` float32 array of Harmony-corrected embeddings.
+    """
+    # PCs
+    PCs = np.ascontiguousarray(PCs, dtype=np.float32)
+    if PCs.ndim != 2:
+        raise ValueError(f'PCs must be 2D, but has {PCs.ndim} dimensions')
+    num_cells, num_PCs = PCs.shape
+    if not np.isfinite(PCs).all():
+        raise ValueError('PCs contains NaN or infinite values')
+
+    # Batch labels -> 0, 1, 2, ... (uint32)
+    batch_labels = np.asarray(batch_labels)
+    if batch_labels.ndim != 1 or len(batch_labels) != num_cells:
+        raise ValueError(f'batch_labels must be 1D with length {num_cells:,} '
+                         f'(the number of rows of PCs)')
+    batch_labels, num_batches = _factorize(batch_labels)
+    batch_labels = batch_labels.astype(np.uint32, copy=False)
+
+    # Scalar parameters (same checks/defaults as brisc)
+    if num_clusters is not None:
+        num_clusters = _check_int(num_clusters, 'num_clusters', 1)
+    max_iterations = 2_147_483_647 if max_iterations is None else \
+        _check_int(max_iterations, 'max_iterations', 1)
+    num_kmeans_iterations = _check_int(num_kmeans_iterations,
+                                       'num_kmeans_iterations', 1)
+    kmeans_tolerance = _check_float(kmeans_tolerance, 'kmeans_tolerance',
+                                    lower=0, lower_open=True)
+    num_init_iterations = _check_int(num_init_iterations,
+                                     'num_init_iterations', 1)
+    oversampling_factor = _check_float(oversampling_factor,
+                                       'oversampling_factor', lower=0,
+                                       lower_open=True)
+    if not kmeans_barbar and (num_init_iterations != 5 or
+                              oversampling_factor != 1):
+        raise ValueError('num_init_iterations and oversampling_factor can '
+                         'only be specified when kmeans_barbar=True')
+    max_clustering_iterations = _check_int(max_clustering_iterations,
+                                           'max_clustering_iterations', 1)
+    block_proportion = _check_float(block_proportion, 'block_proportion',
+                                    lower=0, lower_open=True, upper=1)
+    tolerance = _check_float(tolerance, 'tolerance', lower=0, lower_open=True)
+    if early_stopping and max_clustering_iterations < 4:
+        raise ValueError('max_clustering_iterations must be ≥ 4 when '
+                         'early_stopping=True')
+    clustering_tolerance = _check_float(clustering_tolerance,
+                                        'clustering_tolerance', lower=0,
+                                        lower_open=True)
+    theta = _check_float(theta, 'theta', lower=0, lower_open=False)
+    tau = _check_float(tau, 'tau', lower=0, lower_open=False)
+    alpha = _check_float(alpha, 'alpha', lower=0, lower_open=True, upper=1,
+                         upper_open=True)
+    sigma = _check_float(sigma, 'sigma', lower=0, lower_open=True)
+    if chunk_size_kmeans is not None:
+        chunk_size_kmeans = _check_int(chunk_size_kmeans,
+                                       'chunk_size_kmeans', 1)
+    if chunk_size_Harmony is not None:
+        chunk_size_Harmony = _check_int(chunk_size_Harmony,
+                                        'chunk_size_Harmony', 1)
+        if chunk_size_Harmony % 16:
+            raise ValueError(f'chunk_size_Harmony is {chunk_size_Harmony:,}, '
+                             f'but must be a multiple of 16')
+    seed = _check_int(seed, 'seed', -2**63)
+
+    # Threads
+    if num_threads is None or num_threads == -1:
+        num_threads = os.cpu_count() or 1
+    else:
+        num_threads = _check_int(num_threads, 'num_threads', 1)
+    if num_threads > 64 and brisc_blas() == 'openblas':
+        num_threads = 64  # OpenBLAS can't handle more
+
+    # Size-dependent defaults/bounds
+    if num_clusters is None:
+        num_clusters = max(min(100, int(round(num_cells / 30))), 1)
+    elif num_clusters >= num_cells:
+        raise ValueError(f'num_clusters is {num_clusters:,}, but must be less '
+                         f'than the number of cells ({num_cells:,})')
+    if chunk_size_kmeans is None:
+        chunk_size_kmeans = min(4096, num_cells)
+    elif chunk_size_kmeans >= num_cells:
+        raise ValueError(f'chunk_size_kmeans is {chunk_size_kmeans:,}, but '
+                         f'must be less than the number of cells '
+                         f'({num_cells:,})')
+    if chunk_size_Harmony is None:
+        chunk_size_Harmony = min(max(256, (num_batches + 15) // 16 * 16),
+                                 num_cells)
+    elif chunk_size_Harmony >= num_cells:
+        raise ValueError(f'chunk_size_Harmony is {chunk_size_Harmony:,}, but '
+                         f'must be less than the number of cells '
+                         f'({num_cells:,})')
+
+    # Z = row-normalized PCs
+    Z = numa_zeros((num_cells, num_PCs), dtype=np.float32,
+                   num_threads=num_threads)
+    cluster_labels = numa_zeros(num_cells, dtype=np.uint32,
+                                num_threads=num_threads)
+    is_mac = sys.platform == 'darwin'
+    normalize_rows(arr=PCs, out=Z, num_threads=num_threads, is_mac=is_mac)
+
+    # k-means on Z to initialize the centroids Y. `Y` and `Y_new` swap every
+    # iteration, so after an odd number of iterations the result is in `Y_new`.
+    Y = np.empty((num_clusters, num_PCs), dtype=np.float32)
+    Y_new = np.empty((num_clusters, num_PCs), dtype=np.float32)
+    with threadpool_limits(1, user_api=None if num_threads == 1 else 'blas'):
+        iterations_until_convergence = kmeans(
+            X=Z, cluster_labels=cluster_labels, centroids=Y,
+            centroids_new=Y_new,
+            num_cells_per_cluster=np.empty(num_clusters, dtype=np.uint32),
+            cell_norms=np.array([], dtype=np.float32),
+            kmeans_barbar=kmeans_barbar,
+            num_init_iterations=num_init_iterations,
+            num_kmeans_iterations=num_kmeans_iterations,
+            tolerance=kmeans_tolerance,
+            oversampling_factor=oversampling_factor, seed=seed,
+            chunk_size=chunk_size_kmeans, is_mac=is_mac,
+            num_threads=num_threads)
+    if iterations_until_convergence & 1:
+        Y = Y_new
+    del Y_new, cluster_labels
+    Y = Y[:num_clusters]
+
+    # Harmony: overwrites Z in place with the corrected embedding
+    num_threads = min(num_threads, num_cells)
+    with threadpool_limits(1, user_api=None if num_threads == 1 else 'blas'):
+        harmony(PCs=PCs, Z=Z, Y=Y, batch_labels=batch_labels,
+                num_batches=num_batches, max_iterations=max_iterations,
+                max_clustering_iterations=max_clustering_iterations,
+                block_proportion=block_proportion, tolerance=tolerance,
+                early_stopping=early_stopping,
+                clustering_tolerance=clustering_tolerance, theta=theta,
+                tau=tau, alpha=alpha, sigma=sigma,
+                chunk_size=chunk_size_Harmony, seed=seed, verbose=verbose,
+                num_threads=num_threads,
+                online_Y=bool(update_Y_per_block))
+    return Z

@@ -1,0 +1,8 @@
+.venv/
+build/
+*.so
+*.cpp
+*.egg-info/
+__pycache__/
+gpu/libharmony_gpu.so
+.pytest_cache/

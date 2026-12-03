@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=64", "wheel", "Cython>=3.0", "numpy>=1.17.0", "scipy>=0.16.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "brisc-harmony"
+version = "0.1.0"
+description = "Harmony batch correction extracted from brisc"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "MIT"
+dependencies = ["numpy>=1.17.0", "scipy>=0.16.0"]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[tool.setuptools]
+packages = ["brisc_harmony"]
+
+[tool.setuptools.exclude-package-data]
+"*" = ["*.cpp", "*.c"]

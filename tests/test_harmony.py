@@ -1,0 +1,183 @@
+import numpy as np
+import pytest
+
+from brisc_harmony import harmonize
+
+
+def make_data(seed=0, n_per=1500, n_pcs=20):
+    """Three cell types x three batches; each batch has its own offset."""
+    rng = np.random.default_rng(seed)
+    centers = rng.normal(0, 5, (3, n_pcs))
+    offsets = rng.normal(0, 3, (3, n_pcs))
+    PCs, batch, celltype = [], [], []
+    for b in range(3):
+        for c in range(3):
+            n = n_per // 3
+            PCs.append(centers[c] + offsets[b] + rng.normal(0, 1, (n, n_pcs)))
+            batch += [f'batch{b}'] * n
+            celltype += [c] * n
+    return (np.vstack(PCs).astype(np.float32), np.array(batch),
+            np.array(celltype))
+
+
+def knn_purity(X, labels, k=15):
+    d = ((X[:, None] - X[None]) ** 2).sum(-1)
+    nn = np.argsort(d, 1)[:, 1:k + 1]
+    return (labels[nn] == labels[:, None]).mean()
+
+
+def test_corrects_batches_and_keeps_biology():
+    PCs, batch, celltype = make_data()
+    Z = harmonize(PCs, batch, num_threads=4)
+    assert Z.shape == PCs.shape and Z.dtype == np.float32
+    assert np.isfinite(Z).all()
+    # 3 batches -> chance purity ~1/3; before correction it's ~1
+    assert knn_purity(PCs, batch) > 0.95
+    assert knn_purity(Z, batch) < 0.85
+    assert knn_purity(Z, celltype) > 0.95
+
+
+def test_deterministic_across_thread_counts():
+    PCs, batch, _ = make_data(seed=1)
+    a = harmonize(PCs, batch, num_threads=1, seed=3)
+    b = harmonize(PCs, batch, num_threads=1, seed=3)
+    c = harmonize(PCs, batch, num_threads=8, seed=3)
+    np.testing.assert_array_equal(a, b)
+    np.testing.assert_allclose(a, c, atol=1e-3)
+
+
+def test_matches_harmonypy():
+    harmonypy = pytest.importorskip('harmonypy')
+    import pandas as pd
+    PCs, batch, celltype = make_data(seed=2)
+    Z = harmonize(PCs, batch, num_threads=4)
+    ho = harmonypy.run_harmony(PCs.astype(np.float64),
+                               pd.DataFrame({'b': batch}), ['b'],
+                               random_state=0, verbose=False)
+    Zr = np.asarray(ho.Z_corr)
+    Zr = Zr.T if Zr.shape[0] != PCs.shape[0] else Zr
+    # Same quality of mixing/conservation as the reference implementation
+    assert abs(knn_purity(Z, batch) - knn_purity(Zr, batch)) < 0.1
+    assert knn_purity(Zr, celltype) > 0.95
+    # Per-PC agreement between the two corrected embeddings
+    corr = [np.corrcoef(Z[:, j], Zr[:, j])[0, 1] for j in range(Z.shape[1])]
+    assert np.median(corr) > 0.999, corr
+
+
+def test_input_validation():
+    PCs, batch, _ = make_data(n_per=300)
+    with pytest.raises(ValueError):
+        harmonize(PCs, batch[:-1])
+    with pytest.raises(ValueError):
+        harmonize(PCs, batch, chunk_size_Harmony=17)
+    with pytest.raises(ValueError):
+        harmonize(PCs, batch, alpha=1.0)
+
+
+def test_update_Y_per_block_is_exact():
+    # With a single block and a single Harmony iteration, updating Y after
+    # every block is mathematically the same as updating it once per
+    # clustering iteration, so only floating-point rounding may differ.
+    PCs, batch, _ = make_data(seed=4)
+    kw = dict(block_proportion=1.0, max_iterations=1, num_threads=4)
+    for mci in (1, 3):
+        a = harmonize(PCs, batch, max_clustering_iterations=mci, **kw)
+        b = harmonize(PCs, batch, max_clustering_iterations=mci,
+                      update_Y_per_block=True, **kw)
+        np.testing.assert_allclose(a, b, rtol=0, atol=1e-4)
+
+
+def test_update_Y_per_block_quality():
+    PCs, batch, celltype = make_data(seed=5)
+    a = harmonize(PCs, batch, num_threads=4)
+    b = harmonize(PCs, batch, num_threads=4, update_Y_per_block=True,
+                  max_clustering_iterations=2)
+    assert np.isfinite(b).all()
+    assert abs(knn_purity(a, batch) - knn_purity(b, batch)) < 0.02
+    assert knn_purity(b, celltype) > 0.95
+
+
+# ---- harmonize_fast: the second CPU implementation (block-ordered layout)
+
+def test_fast_corrects_batches_and_keeps_biology():
+    from brisc_harmony import harmonize_fast
+    PCs, batch, celltype = make_data()
+    Z, info = harmonize_fast(PCs, batch, num_threads=4, return_info=True)
+    assert Z.shape == PCs.shape and Z.dtype == np.float32 and np.isfinite(Z).all()
+    assert 1 <= info['iterations'] <= 10 and info['converged']
+    assert knn_purity(Z, batch) < 0.85
+    assert knn_purity(Z, celltype) > 0.95
+
+
+def test_fast_matches_harmonize():
+    from brisc_harmony import harmonize_fast
+    PCs, batch, celltype = make_data(seed=2)
+    ref = harmonize(PCs, batch, update_Y_per_block=True, max_clustering_iterations=2,
+                    block_proportion=0.1, num_threads=4)
+    Z = harmonize_fast(PCs, batch, num_threads=4)
+    corr = [np.corrcoef(ref[:, j], Z[:, j])[0, 1] for j in range(PCs.shape[1])]
+    assert np.median(corr) > 0.99
+    assert abs(knn_purity(ref, batch) - knn_purity(Z, batch)) < 0.05
+    assert abs(knn_purity(ref, celltype) - knn_purity(Z, celltype)) < 0.02
+
+
+def test_fast_repeatable_and_label_dtype_independent():
+    from brisc_harmony import harmonize_fast
+    PCs, batch, _ = make_data(seed=1)
+    a = harmonize_fast(PCs, batch, seed=3, num_threads=4)
+    assert np.array_equal(a, harmonize_fast(PCs, batch, seed=3, num_threads=4))
+    codes = np.unique(batch, return_inverse=True)[1]
+    assert np.array_equal(a, harmonize_fast(PCs, codes, seed=3, num_threads=4))
+    assert np.array_equal(a, harmonize_fast(PCs, codes * 7 - 20, seed=3, num_threads=4))
+    assert not np.array_equal(a, harmonize_fast(PCs, batch, seed=4, num_threads=4))
+    # another thread count: same model, sums taken in another order
+    b = harmonize_fast(PCs, batch, seed=3, num_threads=3)
+    assert np.linalg.norm(a - b) / np.linalg.norm(a) < 1e-2
+
+
+def test_fast_many_batches_odd_sizes_and_options():
+    from brisc_harmony import harmonize_fast
+    rng = np.random.default_rng(0)
+    n = 5003
+    celltype = rng.integers(0, 4, n)
+    batch = rng.integers(0, 37, n)
+    batch[:3] = 37                                    # a batch of three cells
+    PCs = (rng.normal(0, 4, (4, 12))[celltype] + rng.normal(0, 1.5, (38, 12))[batch] +
+           rng.normal(0, 1, (n, 12))).astype(np.float32)
+    for kw in (dict(), dict(block_proportion=1.0), dict(block_proportion=0.013),
+               dict(kmeans_sample=0), dict(tau=5), dict(num_clusters=7),
+               dict(max_iterations=1), dict(num_threads=1), dict(num_threads=7)):
+        kw.setdefault('num_threads', 4)
+        Z = harmonize_fast(PCs, batch, **kw)
+        assert np.isfinite(Z).all()
+        assert knn_purity(Z, celltype) > 0.9, kw
+        assert knn_purity(Z, batch) < knn_purity(PCs, batch), kw
+
+
+def test_fast_input_validation():
+    from brisc_harmony import harmonize_fast
+    PCs, batch, _ = make_data()
+    bad = PCs.copy(); bad[5] = np.nan
+    with pytest.raises(ValueError):
+        harmonize_fast(bad, batch)
+    zero = PCs.copy(); zero[7] = 0
+    with pytest.raises(ValueError):
+        harmonize_fast(zero, batch)
+    with pytest.raises(ValueError):
+        harmonize_fast(PCs, batch[:-1])
+    with pytest.raises(ValueError):
+        harmonize_fast(PCs, batch, alpha=1.5)
+    with pytest.raises(ValueError):
+        harmonize_fast(PCs, batch, num_clusters=len(PCs))
+
+
+def test_factorize_matches_unique():
+    from brisc_harmony.api import _factorize
+    rng = np.random.default_rng(0)
+    for labels in (rng.integers(-5, 40, 1000), rng.integers(0, 10**12, 1000),
+                   rng.integers(0, 3, 1000).astype(np.uint8),
+                   np.array(['b', 'a', 'c'])[rng.integers(0, 3, 1000)],
+                   rng.normal(size=50).round(1)):
+        uniq, inv = np.unique(labels, return_inverse=True)
+        codes, n = _factorize(labels)
+        assert n == len(uniq) and np.array_equal(codes, inv) and codes.dtype == np.int32

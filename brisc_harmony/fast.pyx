@@ -1,0 +1,550 @@
+# cython: language_level=3, boundscheck=False, wraparound=False, cdivision=True, initializedcheck=False
+"""
+A second CPU implementation of the same Harmony model, laid out like the GPU
+version (gpu/harmony_gpu.cu) rather than like brisc:
+
+- The cells are physically reordered once into "block order": a random
+  permutation cut into blocks, each block sorted by batch. `P` (raw PCs), `Z`
+  (normalised) and `R` (soft assignments) are stored in that order, so the
+  clustering and the correction read and write memory sequentially instead
+  of gathering one random row per cell.
+- A block's diversity penalty is computed once per block, from the counts
+  without that block's own cells (brisc: once per chunk of ~256 cells, without
+  that chunk's cells).
+- The centroids are updated after every block.
+- After the first Harmony iteration the soft assignments are carried over to
+  the next one (as the original Harmony does) instead of being recomputed
+  from the centroids.
+
+- The soft assignments `R` are only written to memory on the last clustering
+  pass of a Harmony iteration (earlier passes need just their per-block sums),
+  and the per-batch sums the correction needs are accumulated in that same
+  pass, while each chunk of `R` is still in cache. At a few hundred thousand
+  cells and more the run time is set by memory traffic, not arithmetic.
+
+Results are repeatable for a given seed and number of threads.
+"""
+from cython.parallel cimport parallel, prange, threadid
+from libc.stdlib cimport malloc, free
+from libc.string cimport memcpy, memset
+from libcpp.cmath cimport exp, log, sqrt, abs
+from libcpp.vector cimport vector
+from scipy.linalg.cython_blas cimport sgemm
+from openmp cimport omp_get_wtime
+
+import numpy as np
+
+
+cdef extern from * nogil:
+    """
+    #include <stdint.h>
+    #include <string.h>
+    #if defined(__AVX__)
+    #include <immintrin.h>
+    // copy with non-temporal stores: the destination is not read into the cache first
+    static inline void stream_copy(float* dst, const float* src, size_t n) {
+        size_t i = 0;
+        while (i < n && ((uintptr_t)(dst + i) & 31)) { dst[i] = src[i]; i++; }
+        for (; i + 8 <= n; i += 8) _mm256_stream_ps(dst + i, _mm256_loadu_ps(src + i));
+        for (; i < n; i++) dst[i] = src[i];
+        _mm_sfence();
+    }
+    #else
+    static inline void stream_copy(float* dst, const float* src, size_t n) { memcpy(dst, src, n * sizeof(float)); }
+    #endif
+    """
+    void stream_copy(float* dst, const float* src, size_t n)
+
+
+cdef inline unsigned long long mix(unsigned long long z) noexcept nogil:
+    z = (z ^ (z >> 30)) * <unsigned long long> 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * <unsigned long long> 0x94D049BB133111EB
+    return z ^ (z >> 31)
+
+
+cdef inline unsigned long long permute(unsigned long long i, unsigned long long n,
+                                       int half, unsigned long long key) noexcept nogil:
+    # Pseudo-random permutation of [0, n): a 4-round Feistel network on
+    # 2 * half bits, re-applied until the result is below n ("cycle walking").
+    # Unlike a shuffle it can be evaluated for every index independently.
+    cdef unsigned long long mask = ((<unsigned long long> 1) << half) - 1, l, r, t
+    cdef int rnd
+    while True:
+        l = i >> half
+        r = i & mask
+        for rnd in range(4):
+            t = l ^ (mix(r + key + (<unsigned long long> rnd) * <unsigned long long> 0x9E3779B97F4A7C15) & mask)
+            l = r
+            r = t
+        i = (l << half) | r
+        if i < n:
+            return i
+
+
+def prepare(const float[:, ::1] PCs, const int[::1] batch, const int B,
+            const int bs, const unsigned long long seed, int[::1] order,
+            int[::1] lab, float[:, ::1] P, float[:, ::1] Z,
+            const int num_threads):
+    """
+    Build the block order (`order[p]` = original index of the cell at position
+    `p`, `lab[p]` = its batch) and fill `P` (PCs) and `Z` (row-normalised PCs)
+    in that order. Returns 0, or 1 if a row of PCs is all zero or not finite.
+    """
+    cdef int N = PCs.shape[0], d = PCs.shape[1]
+    cdef int nblk = (N + bs - 1) / bs
+    cdef int i, j, p, q, s, e, b, k, bad = 0, half = 1
+    cdef unsigned long long key = mix(seed * <unsigned long long> 0x2545F4914F6CDD1D + 1234567)
+    cdef float norm, v
+    cdef int* perm = <int*> malloc(<size_t> N * sizeof(int))
+    cdef int* cur
+    if perm == NULL:
+        raise MemoryError()
+    with nogil:
+        while ((<unsigned long long> 1) << (2 * half)) < <unsigned long long> N:
+            half += 1
+        for i in prange(N, schedule='static', num_threads=num_threads):
+            perm[permute(i, N, half, key)] = i
+        # counting sort by batch inside each block
+        with parallel(num_threads=num_threads):
+            cur = <int*> malloc(<size_t> (B + 1) * sizeof(int))
+            for q in prange(nblk, schedule='dynamic'):
+                s = q * bs
+                e = min(N, s + bs)
+                memset(cur, 0, <size_t> (B + 1) * sizeof(int))
+                for p in range(s, e):
+                    cur[batch[perm[p]] + 1] += 1
+                for b in range(B):
+                    cur[b + 1] += cur[b]
+                for p in range(s, e):
+                    k = perm[p]
+                    b = batch[k]
+                    order[s + cur[b]] = k
+                    lab[s + cur[b]] = b
+                    cur[b] += 1
+            free(cur)
+        for p in prange(N, schedule='static', num_threads=num_threads):
+            k = order[p]
+            norm = 0
+            for j in range(d):
+                v = PCs[k, j]
+                P[p, j] = v
+                norm = norm + v * v
+            if not (norm > 0 and norm < <float> 3e38):
+                bad |= 1
+            norm = <float> 1 / sqrt(norm)
+            for j in range(d):
+                Z[p, j] = P[p, j] * norm
+    free(perm)
+    return bad
+
+
+def run(const float[:, ::1] P, float[:, ::1] Z, float[:, ::1] R,
+        const int[::1] order, const int[::1] lab, float[:, ::1] Y,
+        float[:, ::1] out, const int B, const int bs, const int max_iter,
+        const int n_clust, const float tol, const float theta,
+        const float tau, const float alpha, const float sigma,
+        const int num_threads, const bint verbose, double[::1] tm):
+    """
+    Harmony on the block-ordered arrays from `prepare()`; `Y` holds the
+    k-means centroids on entry. Writes the corrected PCs to `out` in the
+    original cell order. Returns (iterations, converged).
+    """
+    cdef int N = Z.shape[0], d = Z.shape[1], K = Y.shape[0]
+    cdef int nblk = (N + bs - 1) / bs, T = num_threads
+    cdef int CH = max(32, min(256, bs / (4 * T)))
+    cdef float c = <float> 2 / sigma, one = 1, zero = 0, neg1 = -1, cinv = sigma / 2
+    cdef char tN = b'N', tT = b'T'
+    cdef int i, j, k, b, q, t, s, e, n, s0, e0, nch, ci, it = 0, phase, want, \
+        conv = 0, final = 0, ch, r0, r1, bb, ntasks, nparts, tk, sg, rows, part, \
+        last_part, nseg, last, hi
+    cdef float norm, inv, a, x, ks, es, kms, ens, tot, lam, f, o, ex, cs_k, v, beta
+    cdef double obj = 0, prev = 0, dkm, den, ddiv, tl = omp_get_wtime(), tn
+    cdef float* r
+    cdef float* l
+    cdef float* op
+    cdef float* target
+    cdef float* rb
+    cdef float* zb
+    cdef int SEG = 4096, PART = 65536
+    # starting a parallel region costs ~0.1 ms, more than the small loops over
+    # (batches x clusters) take unless there are many batches
+    cdef bint big = <long long> B * K > 30000
+    # R and Z are written with non-temporal stores when they are far too big
+    # for the cache anyway
+    cdef bint stream = <long long> N * K * 4 > (<long long> 64 << 20)
+    # Accumulate the correction's per-batch sums T[b] = R_b^T P_b during the
+    # last clustering pass, in per-thread accumulators (first touched rows
+    # only; see `rng`), unless those would be too large (very many batches)
+    cdef bint fuse = <long long> T * B * K * d * 4 <= (<long long> 512 << 20)
+
+    cdef float[:, ::1] O = np.zeros((B, K), np.float32)
+    cdef float[:, :, ::1] Oblk = np.zeros((nblk, B, K), np.float32)
+    cdef float[:, :, ::1] Oacc = np.zeros((T, B, K), np.float32)
+    cdef float[:, ::1] Lg = np.zeros((B, K), np.float32)
+    cdef float[:, ::1] Ysum = np.zeros((K, d), np.float32)
+    cdef float[:, :, ::1] Yblk = np.zeros((nblk, K, d), np.float32)
+    cdef float[:, :, ::1] Yacc = np.zeros((T, K, d), np.float32)
+    cdef float[:, :, ::1] W = np.zeros((B, K, d), np.float32)
+    cdef float[:, ::1] icpt = np.zeros((K, d), np.float32)
+    cdef float[::1] cs = np.zeros(K, np.float32)
+    cdef float[::1] Nb = np.zeros(B, np.float32)
+    cdef float[::1] Prb = np.zeros(B, np.float32)
+    cdef float[::1] th = np.zeros(B, np.float32)
+    cdef double[:, ::1] acc = np.zeros((T, 8), np.float64)   # per-thread k-means / entropy sums
+    cdef double[:, ::1] blkobj = np.zeros((nblk, 2), np.float64)
+    cdef int[:, ::1] rstart = np.zeros((nblk, B + 1), np.int32)
+    cdef vector[int] seg_s, seg_e, task_first, task_batch, task_part
+    cdef float[:, :, ::1] Tpart
+    cdef float[:, ::1] Rbuf = np.empty((T, CH * K), np.float32)   # a thread's chunk of R
+    cdef float[:, ::1] Zbuf = np.empty((T, CH * d), np.float32)   # ... and of Z
+    cdef float[:, :, :, ::1] Tacc = np.zeros((T if fuse else 1, B if fuse else 1, K, d), np.float32)
+    # rng[t] = (first, last) batch thread t has seen in the current block. A
+    # thread's chunks are contiguous and the block is sorted by batch, so these
+    # are the only rows of its accumulators that are set (and need folding).
+    cdef int[:, ::1] rng = np.zeros((T, 16), np.int32)
+
+    with nogil:
+        # ---- batch sizes, run boundaries (rstart[q, b] = first position of batch b in block q)
+        for q in prange(nblk, schedule='static', num_threads=T):
+            s0 = q * bs
+            e0 = min(N, s0 + bs)
+            for i in range(s0, e0):
+                rstart[q, lab[i] + 1] += 1
+            rstart[q, 0] = s0
+            for b in range(B):
+                rstart[q, b + 1] += rstart[q, b]
+        for b in range(B):
+            tot = 0
+            for q in range(nblk):
+                tot = tot + (rstart[q, b + 1] - rstart[q, b])
+            Nb[b] = tot
+            Prb[b] = tot / N
+            if tau > 0:
+                a = tot / (K * tau)
+                th[b] = theta * (<float> 1 - exp(-a * a))
+            else:
+                th[b] = theta
+        # ---- tasks of the first correction pass: each batch's cells, cut into
+        # segments (one gemm each) and grouped into parts of ~PART cells. A batch
+        # with one part accumulates straight into W[b]; others via Tpart.
+        nparts = 0
+        for b in range(B):
+            rows = 0
+            last_part = -1
+            for q in range(nblk):
+                s = rstart[q, b]
+                e = rstart[q, b + 1]
+                while s < e:
+                    n = min(SEG, e - s)
+                    part = rows / PART
+                    if part != last_part:
+                        task_first.push_back(<int> seg_s.size())
+                        task_batch.push_back(b)
+                        task_part.push_back(-1)
+                        last_part = part
+                    seg_s.push_back(s)
+                    seg_e.push_back(s + n)
+                    rows += n
+                    s += n
+            if last_part > 0:  # more than one part: give each a slot in Tpart
+                for i in range(last_part + 1):
+                    task_part[<int> task_part.size() - 1 - i] = nparts + last_part - i
+                nparts += last_part + 1
+        ntasks = <int> task_first.size()
+        task_first.push_back(<int> seg_s.size())
+    Tpart = np.zeros((max(nparts, 1), K, d), np.float32)
+
+    tn = omp_get_wtime(); tm[0] += tn - tl; tl = tn
+    with nogil:
+        # phase 0: initial soft assignments from the k-means centroids (no
+        # diversity penalty, Y fixed); phase >= 1: Harmony iterations
+        for i in range(K):
+            norm = 0
+            for j in range(d):
+                norm = norm + Y[i, j] * Y[i, j]
+            norm = <float> 1 / sqrt(norm)
+            for j in range(d):
+                Y[i, j] = Y[i, j] * norm
+        for it in range(0, max_iter + 1):
+            for ci in range(1 if it == 0 else n_clust):
+                want = it == 0 or ci == n_clust - 1
+                for q in range(nblk):
+                    s0 = q * bs
+                    e0 = min(N, s0 + bs)
+                    nch = (e0 - s0 + CH - 1) / CH
+                    if it > 0:
+                        # log diversity penalty for this block, from the counts
+                        # without the block's own cells
+                        for k in prange(K, schedule='static', num_threads=T,
+                                        use_threads_if=big):
+                            cs_k = 0
+                            for b in range(B):
+                                cs_k = cs_k + max(O[b, k] - Oblk[q, b, k], <float> 0)
+                            for b in range(B):
+                                o = max(O[b, k] - Oblk[q, b, k], <float> 0)
+                                ex = Prb[b] * cs_k
+                                Lg[b, k] = th[b] * log((ex + <float> 1) / (o + ex + <float> 1))
+                    tn = omp_get_wtime(); tm[1] += tn - tl; tl = tn
+                    last = it > 0 and ci == n_clust - 1
+                    if last and fuse and q == 0:
+                        memset(&W[0, 0, 0], 0, <size_t> B * K * d * sizeof(float))
+                    with parallel(num_threads=T):
+                        t = threadid()
+                        memset(&Yacc[t, 0, 0], 0, <size_t> K * d * sizeof(float))
+                        acc[t, 0] = 0
+                        acc[t, 1] = 0
+                        rng[t, 0] = B
+                        rng[t, 1] = -1
+                        rb = &Rbuf[t, 0]
+                        for ch in prange(nch, schedule='static'):
+                            s = s0 + ch * CH
+                            e = min(e0, s + CH)
+                            n = e - s
+                            # chunk of R = (2 / sigma) Z Y^T, then in place to the soft assignments
+                            sgemm(&tT, &tN, &K, &n, &d, &c, &Y[0, 0], &d, &Z[s, 0], &d,
+                                  &zero, rb, &K)
+                            kms = 0
+                            ens = 0
+                            for i in range(s, e):
+                                bb = lab[i]
+                                if bb > rng[t, 1]:  # first cell of a batch for this thread
+                                    hi = rng[t, 1]
+                                    if hi < 0:
+                                        rng[t, 0] = bb
+                                        hi = bb - 1
+                                    memset(&Oacc[t, hi + 1, 0], 0, <size_t> (bb - hi) * K * sizeof(float))
+                                    if last and fuse:
+                                        memset(&Tacc[t, hi + 1, 0, 0], 0,
+                                               <size_t> (bb - hi) * K * d * sizeof(float))
+                                    rng[t, 1] = bb
+                                r = rb + <size_t> (i - s) * K
+                                l = &Lg[bb, 0]
+                                op = &Oacc[t, bb, 0]
+                                norm = 0
+                                if want:
+                                    ks = 0
+                                    es = 0
+                                    for j in range(K):
+                                        a = r[j] - c + l[j]
+                                        x = exp(a)
+                                        norm = norm + x
+                                        ks = ks + x * (c - r[j])
+                                        es = es + x * a
+                                        r[j] = x
+                                    inv = <float> 1 / norm
+                                    kms = kms + ks * inv * cinv
+                                    ens = ens + es * inv - log(norm)
+                                else:
+                                    for j in range(K):
+                                        x = exp(r[j] - c + l[j])
+                                        norm = norm + x
+                                        r[j] = x
+                                    inv = <float> 1 / norm
+                                for j in range(K):
+                                    r[j] = r[j] * inv
+                                for j in range(K):
+                                    op[j] = op[j] + r[j]
+                            sgemm(&tN, &tT, &d, &K, &n, &one, &Z[s, 0], &d, rb, &K,
+                                  &one, &Yacc[t, 0, 0], &d)
+                            acc[t, 0] += kms
+                            acc[t, 1] += ens
+                            if last:
+                                # R is final for this Harmony iteration: keep it, and
+                                # add this chunk to the correction's sums T[batch]
+                                if fuse:
+                                    r0 = s
+                                    while r0 < e:
+                                        bb = lab[r0]
+                                        r1 = r0 + 1
+                                        while r1 < e and lab[r1] == bb:
+                                            r1 = r1 + 1
+                                        n = r1 - r0
+                                        sgemm(&tN, &tT, &d, &K, &n, &one, <float*> &P[r0, 0], &d,
+                                              rb + <size_t> (r0 - s) * K, &K, &one,
+                                              &Tacc[t, bb, 0, 0], &d)
+                                        r0 = r1
+                                if stream:
+                                    stream_copy(&R[s, 0], rb, <size_t> (e - s) * K)
+                                else:
+                                    memcpy(&R[s, 0], rb, <size_t> (e - s) * K * sizeof(float))
+                        # fold the block's new contributions into O, Ysum (and Y), in
+                        # parallel: the accumulators sit in the other threads' caches
+                        for b in prange(B, schedule='static'):
+                            for k in range(K):
+                                tot = 0
+                                for i in range(T):
+                                    if rng[i, 0] <= b and b <= rng[i, 1]:
+                                        tot = tot + Oacc[i, b, k]
+                                O[b, k] += tot - Oblk[q, b, k]
+                                Oblk[q, b, k] = tot
+                            if last and fuse:
+                                for i in range(T):
+                                    if rng[i, 0] <= b and b <= rng[i, 1]:
+                                        for k in range(K):
+                                            for j in range(d):
+                                                W[b, k, j] += Tacc[i, b, k, j]
+                        for k in prange(K, schedule='static'):
+                            norm = 0
+                            for j in range(d):
+                                tot = 0
+                                for i in range(T):
+                                    tot = tot + Yacc[i, k, j]
+                                tot = Ysum[k, j] + tot - Yblk[q, k, j]
+                                Yblk[q, k, j] += tot - Ysum[k, j]
+                                Ysum[k, j] = tot
+                                norm = norm + tot * tot
+                            if it > 0 or q == nblk - 1:
+                                norm = <float> 1 / sqrt(norm)
+                                for j in range(d):
+                                    Y[k, j] = Ysum[k, j] * norm
+                    tn = omp_get_wtime(); tm[2] += tn - tl; tl = tn
+                    if want:
+                        blkobj[q, 0] = 0
+                        blkobj[q, 1] = 0
+                        for t in range(T):
+                            blkobj[q, 0] += acc[t, 0]
+                            blkobj[q, 1] += acc[t, 1]
+
+
+            tn = omp_get_wtime(); tm[3] += tn - tl; tl = tn
+            # ---- objective
+            dkm = 0
+            den = 0
+            ddiv = 0
+            for q in range(nblk):
+                dkm += blkobj[q, 0]
+                den += blkobj[q, 1]
+            for k in range(K):
+                cs_k = 0
+                for b in range(B):
+                    cs_k = cs_k + O[b, k]
+                cs[k] = cs_k
+                for b in range(B):
+                    ex = Prb[b] * cs_k
+                    ddiv += th[b] * O[b, k] * log((O[b, k] + ex + <float> 1) / (ex + <float> 1))
+            obj = 2 * dkm + sigma * den + sigma * ddiv
+            if verbose:
+                with gil:
+                    print(f'iteration {it}: objective = {obj:.2f}')
+            if it == 0:
+                prev = obj
+                continue
+            conv = prev - obj < tol * abs(prev)
+            final = conv or it == max_iter
+
+            tn = omp_get_wtime(); tm[4] += tn - tl; tl = tn
+            # ---- ridge correction. Pass 1: W[b] = sum over batch b's cells of R_i (x) P_i
+            if not fuse:
+                for tk in prange(ntasks, schedule='dynamic', num_threads=T):
+                    b = task_batch[tk]
+                    target = &W[b, 0, 0] if task_part[tk] < 0 else &Tpart[task_part[tk], 0, 0]
+                    for sg in range(task_first[tk], task_first[tk + 1]):
+                        s = seg_s[sg]
+                        n = seg_e[sg] - s
+                        beta = 0 if sg == task_first[tk] else 1
+                        sgemm(&tN, &tT, &d, &K, &n, &one, <float*> &P[s, 0], &d, &R[s, 0], &K,
+                              &beta, target, &d)
+                tn = omp_get_wtime(); tm[5] += tn - tl; tl = tn
+                for tk in range(ntasks):
+                    if task_part[tk] >= 0:
+                        b = task_batch[tk]
+                        if tk == 0 or task_batch[tk - 1] != b:
+                            for k in range(K):
+                                for j in range(d):
+                                    W[b, k, j] = 0
+                        for k in range(K):
+                            for j in range(d):
+                                W[b, k, j] += Tpart[task_part[tk], k, j]
+            for k in prange(K, schedule='static', num_threads=T, use_threads_if=big):
+                for j in range(d):
+                    icpt[k, j] = 0
+                norm = 0
+                for b in range(B):
+                    if O[b, k] >= <float> 1e-5 * Nb[b]:
+                        lam = alpha * Prb[b] * cs[k]
+                        f = lam / (O[b, k] + lam)
+                        norm = norm + f * O[b, k]
+                        for j in range(d):
+                            icpt[k, j] += f * W[b, k, j]
+                if norm > 0:
+                    norm = <float> 1 / norm
+                    for j in range(d):
+                        icpt[k, j] *= norm
+            for b in prange(B, schedule='static', num_threads=T, use_threads_if=big):
+                for k in range(K):
+                    if O[b, k] < <float> 1e-5 * Nb[b]:
+                        for j in range(d):
+                            W[b, k, j] = 0
+                    else:
+                        f = <float> 1 / (O[b, k] + alpha * Prb[b] * cs[k])
+                        for j in range(d):
+                            W[b, k, j] = f * (W[b, k, j] - O[b, k] * icpt[k, j])
+            tn = omp_get_wtime(); tm[6] += tn - tl; tl = tn
+            # Pass 2: Z = P - R W[batch], block by block; normalised, and with each
+            # block's R^T Z for the next round of clustering, unless this is the end
+            for q in range(nblk):
+                s0 = q * bs
+                e0 = min(N, s0 + bs)
+                nch = (e0 - s0 + CH - 1) / CH
+                with parallel(num_threads=T):
+                    t = threadid()
+                    memset(&Yacc[t, 0, 0], 0, <size_t> K * d * sizeof(float))
+                    zb = &Zbuf[t, 0]
+                    for ch in prange(nch, schedule='static'):
+                        s = s0 + ch * CH
+                        e = min(e0, s + CH)
+                        memcpy(zb, &P[s, 0], <size_t> (e - s) * d * sizeof(float))
+                        r0 = s
+                        while r0 < e:
+                            bb = lab[r0]
+                            r1 = r0 + 1
+                            while r1 < e and lab[r1] == bb:
+                                r1 = r1 + 1
+                            n = r1 - r0
+                            sgemm(&tN, &tN, &d, &n, &K, &neg1, &W[bb, 0, 0], &d, &R[r0, 0], &K,
+                                  &one, zb + <size_t> (r0 - s) * d, &d)
+                            r0 = r1
+                        if final:
+                            for i in range(s, e):
+                                memcpy(&out[order[i], 0], zb + <size_t> (i - s) * d,
+                                       <size_t> d * sizeof(float))
+                        else:
+                            for i in range(e - s):
+                                r = zb + <size_t> i * d
+                                norm = 0
+                                for j in range(d):
+                                    norm = norm + r[j] * r[j]
+                                norm = <float> 1 / sqrt(norm)
+                                for j in range(d):
+                                    r[j] = r[j] * norm
+                            n = e - s
+                            sgemm(&tN, &tT, &d, &K, &n, &one, zb, &d, &R[s, 0], &K,
+                                  &one, &Yacc[t, 0, 0], &d)
+                            if stream:
+                                stream_copy(&Z[s, 0], zb, <size_t> n * d)
+                            else:
+                                memcpy(&Z[s, 0], zb, <size_t> n * d * sizeof(float))
+                    if not final:
+                        for k in prange(K, schedule='static'):
+                            for j in range(d):
+                                tot = 0
+                                for i in range(T):
+                                    tot = tot + Yacc[i, k, j]
+                                Yblk[q, k, j] = tot
+            tn = omp_get_wtime(); tm[7] += tn - tl; tl = tn
+            if final:
+                break
+            # restart the clustering on the new Z: Ysum, Y from the block sums
+            for k in range(K):
+                norm = 0
+                for j in range(d):
+                    tot = 0
+                    for q in range(nblk):
+                        tot = tot + Yblk[q, k, j]
+                    Ysum[k, j] = tot
+                    norm = norm + tot * tot
+                norm = <float> 1 / sqrt(norm)
+                for j in range(d):
+                    Y[k, j] = Ysum[k, j] * norm
+            prev = obj
+    return min(it, max_iter), bool(conv)

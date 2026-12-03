@@ -1,0 +1,518 @@
+"""
+GPU Harmony and PCA: ctypes wrapper around libharmony_gpu.so (see harmony_gpu.cu).
+
+    from harmony_gpu import harmonize_gpu, pca_gpu, warmup
+    warmup()                                  # optional: pay the CUDA start-up cost up front
+    pcs = pca_gpu(X_csr, output='cupy')       # or 'torch' / 'numpy'
+    Z = harmonize_gpu(pcs, batch_labels)      # stays on the GPU, same array type as the input
+
+Only needs NumPy at run time (CuPy / PyTorch only if you pass or request their
+arrays); build the library first with ./build.sh.
+"""
+from __future__ import annotations
+
+import ctypes
+import os
+import sys
+import threading
+
+import numpy as np
+
+__all__ = ['harmonize_gpu', 'pca_gpu', 'warmup', 'free_gpu_memory',
+           'half_precision_supported']
+
+_lib = None
+_lock = threading.RLock()  # the library keeps global state: one call at a time
+
+
+_CUDA_LIBS = ('libnvJitLink.so', 'libcublasLt.so', 'libcublas.so',
+              'libcusparse.so', 'libcusolver.so')  # in dependency order
+
+
+def _preload_cuda_siblings():
+    """
+    The dynamic linker resolves our CUDA dependencies by name, so a copy that
+    another package already loaded wins over the one we were built against.
+    CuPy and PyTorch wheels load theirs piecemeal (e.g. only libcublasLt from
+    the `nvidia-*-cu12` wheels), which would leave us with libraries from two
+    different CUDA releases - a crash. If any of them is already loaded, load
+    the rest of the same set first.
+    """
+    try:
+        with open('/proc/self/maps') as f:
+            loaded = {line.split()[-1] for line in f if '/lib' in line}
+    except OSError:
+        return
+    have = {n: p for p in loaded for n in _CUDA_LIBS
+            if os.path.basename(p).startswith(n + '.')}
+    if not have or len(have) == len(_CUDA_LIBS):
+        return
+    import glob
+    dirs = []
+    for p in have.values():
+        d = os.path.dirname(p)
+        # pip layout: site-packages/nvidia/<component>/lib/
+        for cand in [d] + glob.glob(os.path.join(d, '..', '..', '*', 'lib')):
+            cand = os.path.realpath(cand)
+            if cand not in dirs:
+                dirs.append(cand)
+    for n in _CUDA_LIBS:
+        if n in have:
+            continue
+        for d in dirs:
+            hits = sorted(glob.glob(os.path.join(d, n + '.*')))
+            if hits:
+                try:
+                    ctypes.CDLL(hits[0], mode=ctypes.RTLD_GLOBAL)
+                except OSError:
+                    pass
+                break
+
+
+def _load():
+    global _lib
+    if _lib is None:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            'libharmony_gpu.so')
+        _preload_cuda_siblings()
+        lib = ctypes.CDLL(path)
+        c = ctypes
+        lib.hg_run.restype = c.c_int
+        lib.hg_run.argtypes = [
+            c.c_void_p, c.c_void_p, c.c_longlong, c.c_int, c.c_int, c.c_int,
+            c.c_int, c.c_int, c.c_float, c.c_float, c.c_float, c.c_float,
+            c.c_float, c.c_int, c.c_float, c.c_longlong, c.c_ulonglong,
+            c.c_int, c.c_int, c.c_int, c.c_void_p, c.c_void_p, c.c_void_p,
+            c.c_int, c.c_int, c.c_int, c.c_float, c.c_longlong, c.c_int]
+        lib.hg_pca.restype = c.c_int
+        lib.hg_pca.argtypes = [
+            c.c_void_p, c.c_void_p, c.c_void_p, c.c_longlong, c.c_int, c.c_int,
+            c.c_float, c.c_longlong, c.c_int, c.c_int, c.c_int, c.c_int,
+            c.c_void_p, c.c_void_p, c.c_void_p, c.c_void_p, c.c_void_p]
+        lib.hg_warmup.restype = c.c_int
+        lib.hg_warmup.argtypes = [c.c_int, c.c_longlong, c.c_int, c.c_int,
+                                  c.c_int, c.c_int, c.c_int, c.c_int]
+        lib.hg_half_supported.restype = c.c_int
+        lib.hg_half_supported.argtypes = [c.c_int]
+        lib.hg_free.restype = None
+        _lib = lib
+    return _lib
+
+
+# ---- array plumbing: NumPy (host), CuPy and PyTorch (host or device)
+
+def _kind(x):
+    mod = type(x).__module__.split('.')[0]
+    return mod if mod in ('cupy', 'torch') else 'numpy'
+
+
+def _to_host(x):
+    kind = _kind(x)
+    if kind == 'cupy':
+        return x.get()
+    if kind == 'torch':
+        return x.detach().cpu().numpy()
+    return np.asarray(x)
+
+
+class _Array:
+    """A float32 C-contiguous 2D array plus what the C side needs to know."""
+
+    def __init__(self, obj, kind, ptr, device):
+        self.obj, self.kind, self.ptr, self.device = obj, kind, ptr, device
+
+    @property
+    def on_device(self):
+        return self.device is not None
+
+
+def _wrap(x, name):
+    """Input array -> _Array (converting to float32 / contiguous if needed)."""
+    kind = _kind(x)
+    if kind == 'cupy':
+        import cupy as cp
+        x = cp.ascontiguousarray(x, dtype=cp.float32)
+        arr = _Array(x, 'cupy', x.data.ptr, x.device.id)
+    elif kind == 'torch':
+        import torch
+        x = x.detach().to(torch.float32).contiguous()
+        if x.is_cuda:
+            arr = _Array(x, 'torch', x.data_ptr(), x.device.index)
+        else:
+            arr = _Array(x, 'torch', x.data_ptr(), None)
+    else:
+        x = np.ascontiguousarray(x, dtype=np.float32)
+        arr = _Array(x, 'numpy', x.ctypes.data, None)
+    if arr.obj.ndim != 2:
+        raise ValueError(f'{name} must be 2D')
+    return arr
+
+
+def _no_huge_pages(x):
+    """
+    NumPy asks Linux for transparent huge pages for large arrays. When memory
+    is fragmented, the first write to such an array (here: the worker threads
+    copying the result into it) can stall for tens of seconds while the kernel
+    compacts memory. Ordinary pages cost nothing measurable here, so opt out
+    for the result array. Best effort; a no-op off Linux.
+    """
+    if x.nbytes < (64 << 20) or not sys.platform.startswith('linux'):
+        return
+    try:
+        lo = (x.ctypes.data + 4095) & ~4095
+        hi = (x.ctypes.data + x.nbytes) & ~4095
+        ctypes.CDLL(None).madvise(ctypes.c_void_p(lo), ctypes.c_size_t(hi - lo),
+                                  15)  # MADV_NOHUGEPAGE
+    except Exception:
+        pass
+
+
+def _new(kind, shape, device):
+    """Uninitialised float32 output array of the given kind."""
+    if kind == 'cupy':
+        import cupy as cp
+        with cp.cuda.Device(device):
+            x = cp.empty(shape, dtype=cp.float32)
+        return _Array(x, 'cupy', x.data.ptr, device)
+    if kind == 'torch':
+        import torch
+        x = torch.empty(shape, dtype=torch.float32, device=f'cuda:{device}')
+        return _Array(x, 'torch', x.data_ptr(), device)
+    if kind == 'torch-cpu':
+        import torch
+        x = torch.empty(shape, dtype=torch.float32)
+        return _Array(x, 'torch', x.data_ptr(), None)
+    if kind != 'numpy':
+        raise ValueError("output must be 'numpy', 'cupy' or 'torch'")
+    x = np.empty(shape, dtype=np.float32)
+    _no_huge_pages(x)
+    return _Array(x, 'numpy', x.ctypes.data, None)
+
+
+def _wrap_out(out, shape):
+    kind = _kind(out)
+    ok = tuple(out.shape) == tuple(shape)
+    if kind == 'cupy':
+        ok = ok and out.dtype == np.float32 and out.flags.c_contiguous
+        arr = _Array(out, kind, out.data.ptr, out.device.id) if ok else None
+    elif kind == 'torch':
+        import torch
+        ok = ok and out.dtype == torch.float32 and out.is_contiguous() and \
+            not out.requires_grad
+        arr = _Array(out, kind, out.data_ptr(),
+                     out.device.index if out.is_cuda else None) if ok else None
+    else:
+        ok = ok and isinstance(out, np.ndarray) and out.dtype == np.float32 \
+            and out.flags.c_contiguous and out.flags.writeable
+        arr = _Array(out, kind, out.ctypes.data, None) if ok else None
+    if not ok:
+        raise ValueError(f'out must be a writeable C-contiguous float32 array '
+                         f'of shape {tuple(shape)}')
+    return arr
+
+
+def _batch_codes(batch_labels, num_cells):
+    b = _to_host(batch_labels)
+    if b.ndim != 1 or len(b) != num_cells:
+        raise ValueError(f'batch_labels must be 1D with length {num_cells:,}')
+    if b.dtype.kind in 'iu' and b.size:
+        lo, hi = int(b.min()), int(b.max())
+        if lo >= 0 and hi < 1 << 20:  # small non-negative ints: O(N) path
+            counts = np.bincount(b, minlength=hi + 1)
+            if counts.all():
+                return np.ascontiguousarray(b, dtype=np.int32), hi + 1
+            remap = (np.cumsum(counts > 0) - 1).astype(np.int32)
+            return np.ascontiguousarray(remap[b]), int(remap[-1]) + 1
+    uniques, codes = np.unique(b, return_inverse=True)
+    return np.ascontiguousarray(codes.ravel(), dtype=np.int32), len(uniques)
+
+
+def _default_clusters(N):
+    return max(min(100, int(round(N / 30))), 1)
+
+
+_half_ok = {}
+
+
+def half_precision_supported(device=0):
+    """
+    Whether `precision='half'` works on this GPU: it needs tensor cores
+    (compute capability 7.0 or later, i.e. Volta / RTX 20 series and newer)
+    and a cuBLAS that does half-precision matrix products.
+    """
+    device = int(device)
+    if device not in _half_ok:
+        with _lock:
+            rc = _load().hg_half_supported(device)
+        if rc < 0:
+            raise RuntimeError('could not initialise the GPU')
+        _half_ok[device] = bool(rc)
+    return _half_ok[device]
+
+
+def _use_half(precision, device):
+    if precision not in ('auto', 'half', 'float32'):
+        raise ValueError("precision must be 'auto', 'half' or 'float32'")
+    if precision == 'float32':
+        return False
+    ok = half_precision_supported(device)
+    if precision == 'half' and not ok:
+        raise ValueError("precision='half' is not supported on this GPU; "
+                         "use 'auto' or 'float32'")
+    return ok
+
+
+def harmonize_gpu(PCs, batch_labels, *, num_clusters=None, max_iterations=10,
+                  max_clustering_iterations=2, block_proportion=0.1,
+                  tolerance=0.01, theta=2.0, tau=0.0, alpha=0.2, sigma=0.1,
+                  num_kmeans_iterations=25, kmeans_tolerance=1e-2,
+                  kmeans_sample=None, half_transfer=False, seed=0,
+                  num_threads=8, out=None, output=None, device=None,
+                  correction_chunk=None, precision='auto', return_info=False):
+    """
+    Harmony on the GPU. Same model as `brisc_harmony.harmonize(...,
+    update_Y_per_block=True)`; defaults are the "fast" settings
+    (2 clustering iterations, 10% blocks).
+
+    Args:
+        PCs: (num_cells, num_PCs) NumPy array, CuPy array or PyTorch tensor
+             (CPU or CUDA); used as float32, C-contiguous. Arrays already on
+             the GPU are read in place, without a round trip through host
+             memory.
+        batch_labels: length-num_cells labels (any dtype; NumPy / CuPy /
+                      PyTorch / list).
+        out: optional preallocated (num_cells, num_PCs) float32 C-contiguous
+             array or tensor for the result (may be `PCs` itself to correct in
+             place).
+        output: 'numpy', 'cupy' or 'torch': type of the returned array.
+                Default: the same type (and device) as `PCs`. Ignored when
+                `out` is given.
+        device: CUDA device index. Default: the device `PCs` / `out` lives on,
+                else 0.
+        tau: discounts `theta` for small batches (0 = off, the default):
+             batch b uses `theta * (1 - exp(-(N_b / (num_clusters * tau))**2))`,
+             as in `brisc_harmony.harmonize`.
+        num_threads: CPU threads used for host<->GPU staging copies.
+        precision: how the two big working arrays (the normalised PCs and the
+                   cells x clusters soft assignments) are stored on the GPU.
+                   'half': float16, 'float32', or 'auto' (the default): float16
+                   where the GPU supports it (see `half_precision_supported`),
+                   else float32. Half precision takes about half the GPU
+                   memory and is faster; the result differs from float32's by
+                   ~1e-3 relative, far less than between two seeds. The input,
+                   the corrections and the output are float32 either way.
+        correction_chunk: number of cells the correction step works on at a
+                          time. Default: all cells when the GPU has room for
+                          the scratch space (num_clusters + num_PCs floats per
+                          cell), otherwise 2**21. Smaller values need less GPU
+                          memory and are 10-15% slower on millions of cells;
+                          the result is the same.
+        kmeans_sample: number of (randomly chosen) cells the k-means
+                       initialisation runs on; default 500 per cluster.
+                       0 = all cells.
+        half_transfer: move data to and from the GPU as float16 (the
+                       correction is subtracted from the exact float32 PCs on
+                       the CPU). A few percent faster; rounding is ~1e-4 but
+                       it can change the number of iterations, so results can
+                       differ from the exact path as much as another seed.
+                       Only applies to host input and output.
+        return_info: also return a dict with iteration counts and, per phase,
+                     wall time in seconds (adds GPU syncs; slightly slower).
+
+    With a GPU output the result is queued on CUDA's default stream and the
+    call returns without waiting for it (like CuPy / PyTorch operations do).
+    """
+    src = _wrap(PCs, 'PCs')
+    N, d = (int(v) for v in src.obj.shape)
+    if N >= 2**31 // 32:
+        raise ValueError('too many cells for this implementation')
+    if out is not None:
+        dst = _wrap_out(out, (N, d))
+    dev = [a.device for a in ((src, dst) if out is not None else (src,))
+           if a.on_device]
+    if device is None:
+        device = dev[0] if dev else 0
+    if any(v != device for v in dev):
+        raise ValueError('PCs, out and device must refer to the same GPU')
+    if out is None:
+        kind = output or src.kind
+        if kind == 'torch' and output is None and not src.on_device:
+            kind = 'torch-cpu'
+        dst = _new(kind, (N, d), device)
+    codes, B = _batch_codes(batch_labels, N)
+    K = _default_clusters(N) if num_clusters is None else int(num_clusters)
+    if not 1 <= K < N:
+        raise ValueError('num_clusters must be in [1, num_cells)')
+    if not (0 < block_proportion <= 1 and tolerance > 0 and theta >= 0 and tau >= 0 and
+            0 < alpha < 1 and sigma > 0 and max_iterations >= 1 and
+            max_clustering_iterations >= 1 and num_kmeans_iterations >= 1):
+        raise ValueError('invalid parameter value')
+    use_half = _use_half(precision, device)
+    timings = np.zeros(4, dtype=np.float64)
+    info = np.zeros(4, dtype=np.int32)
+    if kmeans_sample is None:
+        kmeans_sample = 500 * K
+    with _lock:
+        rc = _load().hg_run(
+            src.ptr, codes.ctypes.data, N, d, B, K, int(max_iterations),
+            int(max_clustering_iterations), float(block_proportion),
+            float(tolerance), float(theta), float(alpha), float(sigma),
+            int(num_kmeans_iterations), float(kmeans_tolerance),
+            int(kmeans_sample), int(seed) & (2**64 - 1), int(num_threads),
+            int(bool(half_transfer)), int(bool(return_info)), dst.ptr,
+            timings.ctypes.data, info.ctypes.data, int(device),
+            int(src.on_device), int(dst.on_device), float(tau),
+            0 if correction_chunk is None else max(1, int(correction_chunk)),
+            int(use_half))
+    if rc == -3:
+        raise ValueError('PCs contains NaN/infinite values or an all-zero row')
+    if rc:
+        raise RuntimeError(f'harmony_gpu failed (code {rc}; positive = line '
+                           f'of the failing CUDA call in harmony_gpu.cu)')
+    if return_info:
+        return dst.obj, dict(
+            iterations=int(info[0]), kmeans_iterations=int(info[1]),
+            converged=bool(info[2]), half_transfer=bool(info[3]),
+            precision='half' if use_half else 'float32',
+            upload=timings[0], kmeans=timings[1], harmony=timings[2],
+            download=timings[3])
+    return dst.obj
+
+
+def pca_gpu(X, num_PCs=50, *, max_value=None, chunk_size=None,
+            output='numpy', device=0, num_threads=8, return_info=False):
+    """
+    PCA on the GPU of a sparse cells x genes matrix whose genes are scaled to
+    zero mean and unit variance (the input is typically the log-normalised
+    counts of the highly variable genes; do not scale it yourself).
+
+    Exact (covariance + eigendecomposition, not an iterative approximation)
+    and chunked over cells: the dense scaled matrix only ever exists one
+    `chunk_size` block of cells at a time, on the GPU.
+
+    Args:
+        X: SciPy sparse matrix (CSR preferred; float32 data and int32 indices
+           are used without copying) or a dense NumPy array.
+        num_PCs: number of principal components.
+        max_value: clip the scaled values to [-max_value, max_value] before
+                   the PCA, like `scanpy.pp.scale(max_value=10)` / Seurat's
+                   `ScaleData`. Default `None`: no clipping (as brisc).
+        chunk_size: cells per chunk; default about 128 MB of dense data
+                    (16,777 cells for 2,000 genes).
+        output: 'numpy', 'cupy' or 'torch' (a CUDA tensor): type of the
+                returned scores. With 'cupy' / 'torch' they stay on the GPU
+                and can go straight into `harmonize_gpu`.
+        device: CUDA device index.
+        num_threads: CPU threads (statistics and host->GPU staging).
+        return_info: also return a dict with `components` (num_PCs x genes),
+                     `explained_variance`, `explained_variance_ratio`, `mean`
+                     and `std` (the scaling applied to each gene) and per-phase
+                     wall times.
+
+    Returns:
+        (num_cells, num_PCs) float32 scores; signs follow the scikit-learn /
+        scanpy convention (largest-magnitude loading of each PC is positive).
+    """
+    import scipy.sparse as sp
+    if not sp.issparse(X):
+        X = sp.csr_matrix(np.asarray(X, dtype=np.float32))
+    elif X.format != 'csr':
+        X = X.tocsr()
+    N, Gn = X.shape
+    d = int(num_PCs)
+    if not 1 <= d <= min(Gn, N - 1):
+        raise ValueError('num_PCs must be in [1, min(num_genes, num_cells - 1)]')
+    if N >= 2**31 - 1:
+        raise ValueError('too many cells for this implementation')
+    if max_value is not None and not max_value > 0:
+        raise ValueError('max_value must be positive')
+    dst = _new(output, (N, d), device)
+    comps = np.empty((d, Gn), np.float32)
+    var = np.empty(d, np.float32)
+    total = ctypes.c_double(0)
+    timings = np.zeros(4, dtype=np.float64)
+    for attempt in range(2):
+        data = np.ascontiguousarray(X.data, dtype=np.float32)
+        indices = np.ascontiguousarray(X.indices, dtype=np.int32)
+        indptr = np.ascontiguousarray(X.indptr, dtype=np.int64)
+        with _lock:
+            rc = _load().hg_pca(
+                data.ctypes.data, indices.ctypes.data, indptr.ctypes.data, N,
+                Gn, d, float(max_value or 0), int(chunk_size or 0),
+                int(num_threads), int(device), int(dst.on_device),
+                int(bool(return_info)), dst.ptr, comps.ctypes.data,
+                var.ctypes.data, ctypes.byref(total), timings.ctypes.data)
+        if rc != -2 or attempt:
+            break
+        X = X.copy()  # rows with unsorted or duplicate column indices
+        X.sum_duplicates()
+    if rc == -1:
+        raise ValueError('X has column indices outside [0, num_genes)')
+    if rc == -3:
+        raise ValueError('X contains NaN or infinite values')
+    if rc:
+        raise RuntimeError(f'pca_gpu failed (code {rc}; positive = line of '
+                           f'the failing CUDA call in harmony_gpu.cu)')
+    if return_info:
+        return dst.obj, dict(
+            components=comps, explained_variance=var,
+            explained_variance_ratio=var / total.value,
+            statistics=timings[0], gram=timings[1], eigh=timings[2],
+            project=timings[3])
+    return dst.obj
+
+
+def warmup(num_cells=0, num_PCs=50, num_batches=2, *, num_clusters=None,
+           block_proportion=0.1, pca=False, device=0, precision='auto',
+           background=False):
+    """
+    Pay the one-off start-up costs now instead of inside the first real call:
+    creates the CUDA context, loads the kernels and cuBLAS (about 0.3 s) and,
+    if `num_cells` is given, allocates the GPU and pinned host buffers
+    `harmonize_gpu` needs for a dataset of that size.
+
+    Args:
+        num_cells, num_PCs, num_batches, num_clusters, block_proportion:
+            size of the dataset to reserve buffers for (`num_cells=0`: only
+            initialise CUDA).
+        pca: also initialise what `pca_gpu` needs (cuSOLVER).
+        device: CUDA device index.
+        background: run in a background thread and return it immediately, so
+                    the start-up overlaps with e.g. loading the data. A
+                    `harmonize_gpu` / `pca_gpu` call made before it finishes
+                    simply waits for it.
+    """
+    if background:
+        t = threading.Thread(target=warmup, daemon=True, kwargs=dict(
+            num_cells=num_cells, num_PCs=num_PCs, num_batches=num_batches,
+            num_clusters=num_clusters, block_proportion=block_proportion,
+            pca=pca, device=device, precision=precision))
+        t.start()
+        return t
+    with _lock:
+        lib = _load()
+        rs = np.random.default_rng(0)
+        n = 4096
+        # a tiny run loads every kernel and initialises cuBLAS
+        harmonize_gpu(rs.standard_normal((n, num_PCs), dtype=np.float32),
+                      np.arange(n) % 2, max_iterations=1, device=device,
+                      precision=precision)
+        if pca:
+            import scipy.sparse as sp
+            pca_gpu(sp.random(512, 64, 0.2, format='csr', dtype=np.float32,
+                              random_state=0), 4, device=device)
+        if num_cells:
+            N = int(num_cells)
+            K = _default_clusters(N) if num_clusters is None else num_clusters
+            bs = max(1, min(N, int(np.ceil(N * block_proportion))))
+            rc = lib.hg_warmup(int(device), N, int(num_PCs), int(K),
+                               int(num_batches), (N + bs - 1) // bs, int(pca),
+                               int(_use_half(precision, device)))
+            if rc:
+                raise RuntimeError(f'harmony_gpu warm-up failed (code {rc})')
+
+
+def free_gpu_memory():
+    """Release the GPU and pinned host buffers kept between calls."""
+    with _lock:
+        _load().hg_free()
