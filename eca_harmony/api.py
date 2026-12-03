@@ -199,12 +199,12 @@ def eharmonize(PCs: np.ndarray,
 
     # k-means on every `step`-th cell of the block order: a random sample
     # with every batch in proportion (the blocks are sorted by batch)
-    Zf = Zh.view(np.float16) if half else Z
     if kmeans_sample == 0 or kmeans_sample >= num_cells:
-        sample = Zf.astype(np.float32) if half else Zf  # (a float32 copy of all of Z)
+        sample = _fast.half_to_float32(Zh) if half else Z  # (half: a float32 copy of all of Z)
     else:
-        step = num_cells // max(kmeans_sample, num_clusters + 1)
-        sample = np.ascontiguousarray(Zf[::max(step, 1)], dtype=np.float32)
+        step = max(num_cells // max(kmeans_sample, num_clusters + 1), 1)
+        sample = _fast.half_to_float32(np.ascontiguousarray(Zh[::step])) \
+            if half else np.ascontiguousarray(Z[::step])
     num_sampled = len(sample)
     Y = np.empty((num_clusters, num_PCs), dtype=np.float32)
     Y_new = np.empty((num_clusters, num_PCs), dtype=np.float32)
@@ -218,7 +218,9 @@ def eharmonize(PCs: np.ndarray,
             num_init_iterations=5, num_kmeans_iterations=num_kmeans_iterations,
             tolerance=kmeans_tolerance, oversampling_factor=1,
             seed=_signed64(seed),
-            chunk_size=min(4096, num_sampled), is_mac=sys.platform == 'darwin',
+            # (chunks of 1024: of 4096 there are only a dozen in the sample,
+            # which a dozen threads share unevenly)
+            chunk_size=min(1024, num_sampled), is_mac=sys.platform == 'darwin',
             num_threads=min(num_threads, num_sampled))
         if kmeans_iterations & 1:
             Y = Y_new

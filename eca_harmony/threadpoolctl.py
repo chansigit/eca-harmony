@@ -516,6 +516,22 @@ class _LibraryFinder:
         return dll
 
 
+_libraries = None
+
+
+def _loaded_libraries():
+    """
+    The supported libraries loaded into this process, found once: the search
+    reads the process's memory map and resolves every path, about 3 ms a time,
+    which is a tenth of a small Harmony run. A library loaded later is not
+    seen; the BLAS that matters here (SciPy's) is loaded when this package is.
+    """
+    global _libraries
+    if _libraries is None:
+        _libraries = _LibraryFinder().lib_controllers
+    return _libraries
+
+
 class threadpool_limits:
     """
     A context manager that limits BLAS and/or OpenMP libraries to `limits`
@@ -535,7 +551,7 @@ class threadpool_limits:
             raise ValueError(error_message)
         self._states = [
             (library, library.limit(limits))
-            for library in _LibraryFinder().lib_controllers
+            for library in _loaded_libraries()
             if user_api is None or library.user_api == user_api]
 
     def __enter__(self):

@@ -143,6 +143,19 @@ def _aligned(shape, zero=False):
     return buf[off:off + n * 4].view(np.float32).reshape(shape)
 
 
+def half_to_float32(const unsigned short[:, ::1] h):
+    """
+    float16 values (given as their uint16 bits) as a new float32 array, with
+    the F16C instructions: NumPy's own conversion is done in software and is
+    more than ten times slower.
+    """
+    out = np.empty((h.shape[0], h.shape[1]), np.float32)
+    cdef float[:, ::1] o = out
+    if h.shape[0] and h.shape[1]:
+        half_to_float(&o[0, 0], &h[0, 0], <size_t> h.shape[0] * h.shape[1])
+    return out
+
+
 def half_supported():
     """Whether this build can store Z and R as float16 (needs the F16C instructions)."""
     return bool(FAST_HAVE_F16C)
