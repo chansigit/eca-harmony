@@ -100,7 +100,7 @@ def test_update_Y_per_block_quality():
 # ---- harmonize_fast: the second CPU implementation (block-ordered layout)
 
 def test_fast_corrects_batches_and_keeps_biology():
-    from eca_harmony import harmonize as harmonize_fast
+    from eca_harmony import eharmonize as harmonize_fast
     PCs, batch, celltype = make_data()
     Z, info = harmonize_fast(PCs, batch, num_threads=4, return_info=True)
     assert Z.shape == PCs.shape and Z.dtype == np.float32 and np.isfinite(Z).all()
@@ -110,7 +110,7 @@ def test_fast_corrects_batches_and_keeps_biology():
 
 
 def test_fast_matches_harmonize():
-    from eca_harmony import harmonize as harmonize_fast
+    from eca_harmony import eharmonize as harmonize_fast
     PCs, batch, celltype = make_data(seed=2)
     ref = harmonize(PCs, batch, update_Y_per_block=True, max_clustering_iterations=2,
                     block_proportion=0.1, num_threads=4)
@@ -122,7 +122,7 @@ def test_fast_matches_harmonize():
 
 
 def test_fast_repeatable_and_label_dtype_independent():
-    from eca_harmony import harmonize as harmonize_fast
+    from eca_harmony import eharmonize as harmonize_fast
     PCs, batch, _ = make_data(seed=1)
     a = harmonize_fast(PCs, batch, seed=3, num_threads=4)
     assert np.array_equal(a, harmonize_fast(PCs, batch, seed=3, num_threads=4))
@@ -136,7 +136,7 @@ def test_fast_repeatable_and_label_dtype_independent():
 
 
 def test_fast_many_batches_odd_sizes_and_options():
-    from eca_harmony import harmonize as harmonize_fast
+    from eca_harmony import eharmonize as harmonize_fast
     rng = np.random.default_rng(0)
     n = 5003
     celltype = rng.integers(0, 4, n)
@@ -155,7 +155,7 @@ def test_fast_many_batches_odd_sizes_and_options():
 
 
 def test_fast_input_validation():
-    from eca_harmony import harmonize as harmonize_fast
+    from eca_harmony import eharmonize as harmonize_fast
     PCs, batch, _ = make_data()
     bad = PCs.copy(); bad[5] = np.nan
     with pytest.raises(ValueError):
@@ -196,7 +196,7 @@ def _far_from_centroids(seed=0):
 
 
 def test_small_sigma_does_not_underflow():
-    from eca_harmony import harmonize as harmonize_fast
+    from eca_harmony import eharmonize as harmonize_fast
     PCs, batch = _far_from_centroids()
     kw = dict(sigma=0.005, num_clusters=3, num_threads=4)
     assert np.isfinite(harmonize(PCs, batch, **kw)).all()
@@ -205,7 +205,7 @@ def test_small_sigma_does_not_underflow():
 
 
 def test_negative_seed_and_kmeans_barbar_duplicates():
-    from eca_harmony import harmonize as harmonize_fast
+    from eca_harmony import eharmonize as harmonize_fast
     PCs, batch, celltype = make_data()
     for f in (harmonize, harmonize_fast):
         Z = f(PCs, batch, seed=-7, num_threads=4)
@@ -221,7 +221,7 @@ def test_negative_seed_and_kmeans_barbar_duplicates():
 
 
 def test_fast_half_precision():
-    from eca_harmony import harmonize as harmonize_fast
+    from eca_harmony import eharmonize as harmonize_fast
     from eca_harmony.fast import half_supported
     PCs, batch, celltype = make_data(seed=5)
     with pytest.raises(ValueError):

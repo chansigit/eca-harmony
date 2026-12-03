@@ -9,7 +9,7 @@ import eca_harmony
 if not os.path.exists(os.path.join(os.path.dirname(eca_harmony.__file__), 'gpu', 'libharmony_gpu.so')):
     pytest.skip('eca_harmony/gpu/libharmony_gpu.so not built', allow_module_level=True)
 try:
-    from eca_harmony.gpu import harmonize_gpu
+    from eca_harmony.gpu import eharmonize_gpu as harmonize_gpu
     harmonize_gpu(np.random.default_rng(0).normal(size=(200, 5)).astype(np.float32),
                   np.arange(200) % 2)
 except (OSError, RuntimeError) as e:

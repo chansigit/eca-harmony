@@ -1,10 +1,10 @@
 """
 GPU Harmony and PCA: ctypes wrapper around libharmony_gpu.so (see harmony_gpu.cu).
 
-    from eca_harmony.gpu import harmonize_gpu, pca_gpu, warmup
+    from eca_harmony.gpu import eharmonize_gpu, pca_gpu, warmup
     warmup()                                  # optional: pay the CUDA start-up cost up front
     pcs = pca_gpu(X_csr, output='cupy')       # or 'torch' / 'numpy'
-    Z = harmonize_gpu(pcs, batch_labels)      # stays on the GPU, same array type as the input
+    Z = eharmonize_gpu(pcs, batch_labels)      # stays on the GPU, same array type as the input
 
 Only needs NumPy at run time (CuPy / PyTorch only if you pass or request their
 arrays); build the library first with ./build.sh.
@@ -18,7 +18,7 @@ import threading
 
 import numpy as np
 
-__all__ = ['harmonize_gpu', 'pca_gpu', 'warmup', 'free_gpu_memory',
+__all__ = ['eharmonize_gpu', 'pca_gpu', 'warmup', 'free_gpu_memory',
            'half_precision_supported']
 
 _lib = None
@@ -262,7 +262,7 @@ def _use_half(precision, device):
     return ok
 
 
-def harmonize_gpu(PCs, batch_labels, *, num_clusters=None, max_iterations=10,
+def eharmonize_gpu(PCs, batch_labels, *, num_clusters=None, max_iterations=10,
                   max_clustering_iterations=2, block_proportion=0.1,
                   tolerance=0.01, theta=2.0, tau=0.0, alpha=0.2, sigma=0.1,
                   num_kmeans_iterations=25, kmeans_tolerance=1e-2,
@@ -291,7 +291,7 @@ def harmonize_gpu(PCs, batch_labels, *, num_clusters=None, max_iterations=10,
                 else 0.
         tau: discounts `theta` for small batches (0 = off, the default):
              batch b uses `theta * (1 - exp(-(N_b / (num_clusters * tau))**2))`,
-             as in `eca_harmony.harmonize`.
+             as in `eca_harmony.eharmonize`.
         num_threads: CPU threads used for host<->GPU staging copies.
         precision: how the two big working arrays (the normalised PCs and the
                    cells x clusters soft assignments) are stored on the GPU.
@@ -401,7 +401,7 @@ def pca_gpu(X, num_PCs=50, *, max_value=None, chunk_size=None,
                     (16,777 cells for 2,000 genes).
         output: 'numpy', 'cupy' or 'torch' (a CUDA tensor): type of the
                 returned scores. With 'cupy' / 'torch' they stay on the GPU
-                and can go straight into `harmonize_gpu`.
+                and can go straight into `eharmonize_gpu`.
         device: CUDA device index.
         num_threads: CPU threads (statistics and host->GPU staging).
         return_info: also return a dict with `components` (num_PCs x genes),
@@ -469,7 +469,7 @@ def warmup(num_cells=0, num_PCs=50, num_batches=2, *, num_clusters=None,
     Pay the one-off start-up costs now instead of inside the first real call:
     creates the CUDA context, loads the kernels and cuBLAS (about 0.3 s) and,
     if `num_cells` is given, allocates the GPU and pinned host buffers
-    `harmonize_gpu` needs for a dataset of that size.
+    `eharmonize_gpu` needs for a dataset of that size.
 
     Args:
         num_cells, num_PCs, num_batches, num_clusters, block_proportion:
@@ -479,7 +479,7 @@ def warmup(num_cells=0, num_PCs=50, num_batches=2, *, num_clusters=None,
         device: CUDA device index.
         background: run in a background thread and return it immediately, so
                     the start-up overlaps with e.g. loading the data. A
-                    `harmonize_gpu` / `pca_gpu` call made before it finishes
+                    `eharmonize_gpu` / `pca_gpu` call made before it finishes
                     simply waits for it.
     """
     if background:
@@ -494,7 +494,7 @@ def warmup(num_cells=0, num_PCs=50, num_batches=2, *, num_clusters=None,
         rs = np.random.default_rng(0)
         n = 4096
         # a tiny run loads every kernel and initialises cuBLAS
-        harmonize_gpu(rs.standard_normal((n, num_PCs), dtype=np.float32),
+        eharmonize_gpu(rs.standard_normal((n, num_PCs), dtype=np.float32),
                       np.arange(n) % 2, max_iterations=1, device=device,
                       precision=precision)
         if pca:

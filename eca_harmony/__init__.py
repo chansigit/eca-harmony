@@ -1,8 +1,8 @@
 """
 eca_harmony: fast Harmony batch correction for the ECA project.
 
-    from eca_harmony import harmonize                 # CPU
-    from eca_harmony.gpu import harmonize_gpu         # CUDA (needs gpu/build.sh)
+    from eca_harmony import eharmonize                # CPU
+    from eca_harmony.gpu import eharmonize_gpu        # CUDA (needs gpu/build.sh)
 
 Builds on brisc (https://github.com/briscverse/brisc, MIT license); brisc's
 own Harmony code is kept in `eca_harmony._brisc` for benchmarking.
@@ -21,6 +21,6 @@ if hasattr(os, 'sched_setaffinity'):
     _np.linalg.svd([[0]])
     os.sched_setaffinity(0, range(os.cpu_count()))
 
-from .api import harmonize
+from .api import eharmonize
 
-__all__ = ['harmonize']
+__all__ = ['eharmonize']

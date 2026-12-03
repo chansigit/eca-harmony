@@ -1,7 +1,7 @@
 """
 NumPy interfaces to the two CPU implementations.
 
-`harmonize` is the public one (kernel: fast.pyx). `brisc_harmonize` is brisc's
+`eharmonize` is the public one (kernel: fast.pyx). `brisc_harmonize` is brisc's
 own implementation (kernel: brisc_kernel.pyx) with the argument handling of
 `brisc.SingleCell.harmonize()`; it is kept as the reference for benchmarks and
 tests and is reachable as `eca_harmony._brisc.harmonize`.
@@ -21,7 +21,7 @@ from .brisc_kernel import harmony, normalize_rows
 from .kmeans import kmeans
 from . import fast as _fast
 
-__all__ = ['harmonize', 'brisc_harmonize', 'numa_zeros']
+__all__ = ['eharmonize', 'brisc_harmonize', 'numa_zeros']
 
 
 def numa_zeros(shape, dtype=np.float64, *, num_threads: int) -> np.ndarray:
@@ -98,26 +98,26 @@ def _factorize(labels: np.ndarray) -> tuple[np.ndarray, int]:
     return np.ascontiguousarray(codes.ravel(), dtype=np.int32), len(uniq)
 
 
-def harmonize(PCs: np.ndarray,
-              batch_labels: np.ndarray | list,
-                   *,
-                   num_clusters: int | None = None,
-                   max_iterations: int = 10,
-                   max_clustering_iterations: int = 2,
-                   block_proportion: float = 0.1,
-                   tolerance: float = 0.01,
-                   theta: float = 2,
-                   tau: float = 0,
-                   alpha: float = 0.2,
-                   sigma: float = 0.1,
-                   num_kmeans_iterations: int = 25,
-                   kmeans_tolerance: float = 1e-2,
-                   kmeans_sample: int | None = None,
-                   seed: int = 0,
-                   precision: str = 'auto',
-                   verbose: bool = False,
-                   return_info: bool = False,
-                   num_threads: int | None = -1):
+def eharmonize(PCs: np.ndarray,
+               batch_labels: np.ndarray | list,
+               *,
+               num_clusters: int | None = None,
+               max_iterations: int = 10,
+               max_clustering_iterations: int = 2,
+               block_proportion: float = 0.1,
+               tolerance: float = 0.01,
+               theta: float = 2,
+               tau: float = 0,
+               alpha: float = 0.2,
+               sigma: float = 0.1,
+               num_kmeans_iterations: int = 25,
+               kmeans_tolerance: float = 1e-2,
+               kmeans_sample: int | None = None,
+               seed: int = 0,
+               precision: str = 'auto',
+               verbose: bool = False,
+               return_info: bool = False,
+               num_threads: int | None = -1):
     """
     Harmony (the Harmony2 model, as in brisc) on a matrix of PCs. The same
     model as brisc's own code (`eca_harmony._brisc.harmonize`), in an
@@ -125,7 +125,7 @@ def harmonize(PCs: np.ndarray,
     laid out like the GPU version (see `fast.pyx`): the cells are physically
     reordered once into random blocks sorted by batch, so that every pass
     reads memory sequentially. Arguments and defaults match
-    `eca_harmony.gpu.harmonize_gpu` (2 clustering iterations per Harmony
+    `eca_harmony.gpu.eharmonize_gpu` (2 clustering iterations per Harmony
     iteration, 10% blocks, centroids updated after every block, k-means
     initialisation on a sample of 500 cells per cluster).
 
