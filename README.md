@@ -18,17 +18,18 @@ Z = eharmonize_gpu(PCs, batch_labels)              # NumPy, CuPy or PyTorch arra
 
 ## Performance
 
-The Harmony step only: 50 PCs, 100 clusters, every method's default settings,
-all run to convergence (3 to 5 iterations). Machine: i9-10900X (10 cores) and
-an RTX 3090 (24 GB).
+The Harmony step only: 50 PCs, 100 clusters, every method's default settings
+and convergence test (eca needs 3 to 5 iterations, harmonypy 5 to 7; on
+mouse_pancreas_atlas harmonypy often stops at its limit of 10). Machine:
+i9-10900X (10 cores) and an RTX 3090 (24 GB).
 
 ### Real data: time
 
 | dataset | cells | batches | harmonypy 2.1 | brisc | **eca (CPU)** | **eca (GPU)** | rapids-singlecell 0.18 |
 |---|---|---|---|---|---|---|---|
 | dkd | 39k | 11 | 0.81 s | 173 ms | **27 ms** | **6.1 ms** | 94 ms |
-| gtex_v9 | 208k | 15 | 2.03 s | 554 ms | **90 ms** | **14.9 ms** | 263 ms |
-| hypomap | 384k | 24 | 3.06 s | 560 ms | **114 ms** | **18.9 ms** | 412 ms |
+| gtex_v9 | 208k | 53 | 1.68 s | 550 ms | **94 ms** | **16.1 ms** | 299 ms |
+| hypomap | 384k | 29 | 3.75 s | 860 ms | **140 ms** | **23.2 ms** | 442 ms |
 | immune_cell_atlas | 325k | 12 | 2.53 s | 513 ms | **100 ms** | **16.4 ms** | 352 ms |
 | mouse_pancreas_atlas | 291k | 56 | 3.93 s | 503 ms | **121 ms** | **19.2 ms** | 342 ms |
 
@@ -36,14 +37,14 @@ an RTX 3090 (24 GB).
 
 Host memory for the CPU methods, GPU memory for the GPU methods. The CPU
 figure includes the result array (the same size as the input); with
-`out=PCs` (correction in place) it is 78 MiB on hypomap. The GPU figure
+`out=PCs` (correction in place) it is 74 MiB on hypomap. The GPU figure
 likewise includes the result array.
 
 | dataset | input | brisc | **eca (CPU)** | **eca (GPU)** | rapids-singlecell |
 |---|---|---|---|---|---|
 | dkd | 7 MiB | 47 MiB | **25 MiB** | **42 MiB** | 68 MiB |
-| gtex_v9 | 40 MiB | 184 MiB | **97 MiB** | **94 MiB** | 298 MiB |
-| hypomap | 73 MiB | 311 MiB | **168 MiB** | **160 MiB** | 684 MiB |
+| gtex_v9 | 40 MiB | 182 MiB | **98 MiB** | **106 MiB** | 240 MiB |
+| hypomap | 73 MiB | 306 MiB | **169 MiB** | **184 MiB** | 444 MiB |
 | immune_cell_atlas | 62 MiB | 269 MiB | **145 MiB** | **140 MiB** | 460 MiB |
 | mouse_pancreas_atlas | 55 MiB | 245 MiB | **132 MiB** | **138 MiB** | 388 MiB |
 
@@ -51,20 +52,35 @@ likewise includes the result array.
 
 | cells | brisc | **eca (CPU)** | **eca (GPU)** | rapids-singlecell |
 |---|---|---|---|---|
-| 1M | 2.40 s | **0.35 s** | **0.07 s** | 0.77 s |
-| 10M | 22.8 s | **3.4 s** | **0.48 s** | 3.27 s |
+| 1M | 2.72 s | **0.35 s** | **0.07 s** | 0.77 s |
+| 10M | 25.1 s | **3.4 s** | **0.48 s** | 3.46 s |
 | 24M | | | **1.4 s** | |
-| 40M | | | **2.2 s** | |
-| 64M | | | **3.5 s** | |
+| 40M | | | **2.1 s** | |
+| 64M | | | **3.3 s** | |
 
 A 24 GB card takes up to 64M cells (corrected in place on the GPU, 21.8 GB in
 use; 40M cells take 13.9 GB).
 
 ### Integration quality
 
-Batch mixing, cell-type purity and macro-averaged purity agree between the
-methods to within seed-to-seed noise. On hypomap, for example, they are about
-0.113 / 0.982 / 0.830.
+Batch mixing / cell-type purity / macro-averaged purity, mean over 5 seeds:
+
+| dataset | harmonypy 2.1 | brisc | **eca (CPU)** | rapids-singlecell |
+|---|---|---|---|---|
+| dkd | 0.643 / 0.944 / 0.885 | 0.641 / 0.944 / 0.884 | 0.642 / 0.944 / 0.886 | 0.643 / 0.944 / 0.887 |
+| gtex_v9 | 0.531 / 0.767 / 0.472 | 0.527 / 0.772 / 0.478 | 0.527 / 0.772 / 0.478 | 0.528 / 0.771 / 0.478 |
+| hypomap | 0.511 / 0.973 / 0.791 | 0.509 / 0.972 / 0.787 | 0.509 / 0.974 / 0.798 | 0.510 / 0.973 / 0.795 |
+| immune_cell_atlas | 0.489 / 0.780 / 0.659 | 0.480 / 0.783 / 0.662 | 0.482 / 0.783 / 0.662 | 0.481 / 0.783 / 0.663 |
+| mouse_pancreas_atlas | 0.515 / 0.971 / 0.833 | 0.514 / 0.979 / 0.866 | 0.514 / 0.979 / 0.866 | 0.514 / 0.980 / 0.862 |
+
+brisc, eca and rapids-singlecell agree to within seed-to-seed noise (standard
+deviations up to 0.002 for mixing and purity, 0.008 for macro-averaged
+purity), except on hypomap, where eca's purity and macro-averaged purity are
+0.002 and 0.011 above brisc's (rapids-singlecell lies in between). harmonypy
+mixes slightly more and keeps slightly less purity on gtex_v9 and
+immune_cell_atlas; on mouse_pancreas_atlas it stopped at 10 iterations
+without converging for 3 of the 5 seeds. The GPU version's figures are
+within 0.007 of the CPU version's.
 
 ### How these were measured
 
@@ -77,15 +93,19 @@ methods to within seed-to-seed noise. On hypomap, for example, they are about
   (`eca_harmony._brisc`, 20 threads), not a call through the brisc package's
   `SingleCell` interface.
 - The PCs, batch labels and cell-type labels of the real datasets come from
-  the datasets themselves. The metrics are 30-nearest-neighbour statistics on
-  30,000 sampled cells, not a standard benchmark such as scIB.
+  the datasets themselves. The batch labels are each dataset's
+  `batch_refined` column: for hypomap the original `Batch_ID` (29 batches;
+  its `batch` column puts 92% of the cells in one batch, "pooled"), for
+  gtex_v9 donor and sample preparation (53 batches); for the other three it
+  is the same as their `batch` column.
+- The metrics are 30-nearest-neighbour statistics on 30,000 sampled cells,
+  not a standard benchmark such as scIB.
 - Inputs of 1M cells and more are the hypomap PCs resampled with noise and
-  extra batch shifts (480 batches). They show speed and memory, not
+  extra batch shifts (580 batches). They show speed and memory, not
   integration quality on a real atlas of that size. The 24M, 40M and 64M times
   are first calls, in place.
-- harmonypy was run once per dataset and its memory was not measured. On
-  mouse_pancreas_atlas it stopped at 10 iterations without converging, with a
-  slightly lower purity (0.970 against 0.979 for the others).
+- harmonypy's time is from one call per dataset; its memory was not
+  measured.
 - This card clocks down when warm; GPU times vary by about 10%.
 - The CPU times use the AVX-512 kernels (see "Why it is fast"), which this
   machine has. Without them (the BLAS and a compiled loop) the same code
