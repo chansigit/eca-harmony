@@ -117,6 +117,10 @@ def eharmonize(PCs: np.ndarray,
     (`eca_harmony._brisc.harmonize`) by about as much as a different seed
     does. Results are repeatable for a given seed and `num_threads`.
 
+    PCs: (num_cells, num_PCs). A float32 or float64 NumPy array with
+    contiguous rows (C order, also a view that skips rows) is read where it
+    is; anything else is first converted to a C-contiguous float32 array.
+
     batch_labels: one label per cell, of any type; a pandas Categorical or
     categorical Series is used as it is.
 
@@ -144,7 +148,10 @@ def eharmonize(PCs: np.ndarray,
     given) and, with `return_info`, a dict with the iteration counts.
     """
     PCs_given = PCs
-    PCs = np.ascontiguousarray(PCs, dtype=np.float32)
+    # float32 or float64 with contiguous rows is read where it is; anything
+    # else (other types, Fortran order) becomes a C-contiguous float32 array
+    if not _fast.rows_readable(PCs):
+        PCs = np.ascontiguousarray(PCs, dtype=np.float32)
     if PCs.ndim != 2:
         raise ValueError(f'PCs must be 2D, but has {PCs.ndim} dimensions')
     num_cells, num_PCs = PCs.shape
@@ -242,26 +249,12 @@ def eharmonize(PCs: np.ndarray,
         step = max(num_cells // max(kmeans_sample, num_clusters + 1), 1)
         sample = _fast.half_to_float32(np.ascontiguousarray(Zh[::step])) \
             if half else np.ascontiguousarray(Z[::step])
-    num_sampled = len(sample)
     Y = np.empty((num_clusters, num_PCs), dtype=np.float32)
-    Y_new = np.empty((num_clusters, num_PCs), dtype=np.float32)
+    # (the BLAS, where it is used, is called from the kernel's own threads)
     with threadpool_limits(1, user_api=None if num_threads == 1 else 'blas'):
-        kmeans_iterations = kmeans(
-            X=sample,
-            cluster_labels=np.empty(num_sampled, dtype=np.uint32),
-            centroids=Y, centroids_new=Y_new,
-            num_cells_per_cluster=np.empty(num_clusters, dtype=np.uint32),
-            cell_norms=np.array([], dtype=np.float32), kmeans_barbar=False,
-            num_init_iterations=5, num_kmeans_iterations=num_kmeans_iterations,
-            tolerance=kmeans_tolerance, oversampling_factor=1,
-            seed=_signed64(seed),
-            # (chunks of 1024: of 4096 there are only a dozen in the sample,
-            # which a dozen threads share unevenly)
-            chunk_size=min(1024, num_sampled), is_mac=sys.platform == 'darwin',
-            num_threads=min(num_threads, num_sampled))
-        if kmeans_iterations & 1:
-            Y = Y_new
-        Y = np.ascontiguousarray(Y)
+        kmeans_iterations = _fast.kmeans(
+            sample, Y, num_kmeans_iterations, kmeans_tolerance, seed % 2**64,
+            min(num_threads, len(sample)))
         timings = np.zeros(5)
         iterations, converged = _fast.run(
             PCs, P, Ph, Z, Zh, half, order, lab, Y, out, num_batches,

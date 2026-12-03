@@ -404,3 +404,28 @@ def test_needs_two_clustering_passes():
         eharmonize(PCs, batch, max_clustering_iterations=1)
     Z = eharmonize(PCs, batch, max_clustering_iterations=3, num_threads=2)
     assert np.isfinite(Z).all()
+
+
+def test_input_layouts_and_types():
+    # float64 and row-sliced inputs are read where they are, other layouts are
+    # converted first: the result is that of the float32 C-contiguous array
+    import eca_harmony.fast as fast
+    from eca_harmony import eharmonize
+    PCs, batch, _ = make_data()
+    for precision in ('float32', 'auto'):
+        ref = eharmonize(PCs, batch, num_threads=3, precision=precision)
+        wide = np.zeros((2 * len(PCs), PCs.shape[1] + 3), np.float64)
+        wide[::2, :PCs.shape[1]] = PCs
+        for other in (PCs.astype(np.float64), np.asfortranarray(PCs), wide[::2, :PCs.shape[1]],
+                      PCs[::-1][::-1], PCs.astype(np.float64).tolist(), PCs.astype('>f4')):
+            Z = eharmonize(other, batch, num_threads=3, precision=precision)
+            assert Z.dtype == np.float32 and np.array_equal(Z, ref)
+    assert fast.rows_readable(PCs.astype(np.float64)) and fast.rows_readable(wide[::2, :5])
+    assert not fast.rows_readable(np.asfortranarray(PCs)) and not fast.rows_readable(PCs[:, ::2])
+    assert not fast.rows_readable(PCs.astype(np.int32)) and not fast.rows_readable(PCs.tolist())
+    bad = PCs.astype(np.float64); bad[3, 2] = np.inf
+    with pytest.raises(ValueError):
+        eharmonize(bad, batch)
+    big = PCs.astype(np.float64); big[3] *= 1e30      # finite as float64, not as float32
+    with pytest.raises(ValueError):
+        eharmonize(big, batch)

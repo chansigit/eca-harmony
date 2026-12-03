@@ -27,6 +27,7 @@ The CPU implementation behind `eharmonize`: the same Harmony model as brisc
 Results are repeatable for a given seed and number of threads.
 """
 from cython.parallel cimport parallel, prange, threadid
+from libc.stddef cimport ptrdiff_t
 from libc.stdlib cimport malloc, free
 from libc.string cimport memcmp, memcpy, memset
 from libcpp.cmath cimport exp, log, sqrt, abs
@@ -80,17 +81,53 @@ cdef extern from * nogil:
     static inline void half_to_float(float* dst, const uint16_t* src, size_t n) {}
     static inline void float_to_half(uint16_t* dst, const float* src, size_t n) {}
     #endif
-    // bring a row that is about to be read from an unpredictable place into the cache
-    #if defined(__GNUC__) || defined(__clang__)
-    static inline void prefetch_row(const float* p, int n) {
-        for (int i = 0; i < n; i += 16) __builtin_prefetch(p + i);
+    // A batch's log diversity penalty for a block, L = theta log((E + 1) / (O + E + 1)),
+    // with O the batch's counts without the block's own (Oq) and E = prb * cs
+    // its expected ones; and a batch's part of the diversity term of the
+    // objective. Plain loops over the clusters with nothing in the way of
+    // taking the logs 8 or 16 at a time.
+    #include <math.h>
+    static inline void penalty_row(float* __restrict__ L, const float* __restrict__ O, const float* __restrict__ Oq,
+                                   const float* __restrict__ cs, float prb, float theta, int K) {
+        for (int k = 0; k < K; k++) {
+            float o = O[k] - Oq[k]; o = o > 0 ? o : 0;
+            float e = prb * cs[k];
+            L[k] = theta * logf((e + 1.f) / (o + e + 1.f));
+        }
     }
-    #else
-    static inline void prefetch_row(const float* p, int n) {}
+    static inline float diversity_row(const float* __restrict__ O, const float* __restrict__ cs, float prb, int K) {
+        float tot = 0;
+        for (int k = 0; k < K; k++) {
+            float e = prb * cs[k];
+            tot += O[k] * logf((O[k] + e + 1.f) / (e + 1.f));
+        }
+        return tot;
+    }
+    // The caller's PCs are read where they are: `base` points at their first
+    // element, rows are `step` bytes apart and contiguous, of float or double.
+    // fetch_row: row k as d floats; prefetch_row: bring it into the cache
+    // (rows are read in an unpredictable order).
+    static inline void fetch_row(const char* base, ptrdiff_t step, int dbl, long k, int d, float* dst) {
+        const char* p = base + k * step;
+        if (dbl) {
+            const double* x = (const double*) p;
+            for (int j = 0; j < d; j++) dst[j] = (float) x[j];
+        } else {
+            memcpy(dst, p, (size_t) d * sizeof(float));
+        }
+    }
+    static inline void prefetch_row(const char* base, ptrdiff_t step, int dbl, long k, int d) {
+    #if defined(__GNUC__) || defined(__clang__)
+        const char* p = base + k * step;
+        for (int i = 0, n = d * (dbl ? 8 : 4); i < n; i += 64) __builtin_prefetch(p + i);
     #endif
+    }
     """
     void stream_copy(float* dst, const float* src, size_t n)
-    void prefetch_row(const float* p, int n)
+    void penalty_row(float* L, const float* O, const float* Oq, const float* cs, float prb, float theta, int K)
+    float diversity_row(const float* O, const float* cs, float prb, int K)
+    void fetch_row(const char* base, ptrdiff_t step, int dbl, long k, int d, float* dst)
+    void prefetch_row(const char* base, ptrdiff_t step, int dbl, long k, int d)
     void half_to_float(float* dst, const unsigned short* src, size_t n)
     void float_to_half(unsigned short* dst, const float* src, size_t n)
     int FAST_HAVE_F16C
@@ -145,6 +182,18 @@ def half_to_float32(const unsigned short[:, ::1] h):
     if h.shape[0] and h.shape[1]:
         half_to_float(&o[0, 0], &h[0, 0], <size_t> h.shape[0] * h.shape[1])
     return out
+
+
+def rows_readable(PCs):
+    """
+    Whether `prepare()` and `run()` can read `PCs` where it is: a 2D NumPy
+    array of float32 or float64 (native byte order, aligned) whose rows are
+    contiguous. A float64 array or a view that skips rows is then never copied
+    or converted as a whole.
+    """
+    return (isinstance(PCs, np.ndarray) and PCs.ndim == 2 and
+            PCs.dtype in (np.float32, np.float64) and PCs.dtype.isnative and
+            PCs.flags.aligned and (PCs.shape[1] <= 1 or PCs.strides[1] == PCs.itemsize))
 
 
 def half_supported():
@@ -280,7 +329,7 @@ def factorize_objects(labels):
     return codes, uniques
 
 
-def prepare(const float[:, ::1] PCs, const int[::1] batch, const int B,
+def prepare(PCs, const int[::1] batch, const int B,
             const int bs, const unsigned long long seed, int[::1] order,
             int[::1] lab, float[:, ::1] P, unsigned short[:, ::1] Ph,
             float[:, ::1] Z, unsigned short[:, ::1] Zh, const bint h16,
@@ -289,9 +338,14 @@ def prepare(const float[:, ::1] PCs, const int[::1] batch, const int B,
     Build the block order (`order[p]` = original index of the cell at position
     `p`, `lab[p]` = its batch) and fill, in that order, the copy of the PCs and
     the row-normalised PCs: `P` and `Z`, or `Ph` and `Zh` as float16 if `h16`.
-    Returns 0, or 1 if a row of PCs is all zero or not finite.
+    `PCs`: a 2D float32 or float64 array whose rows are contiguous (see
+    `rows_readable`); it is read where it is. Returns 0, or 1 if a row of PCs
+    is all zero or not finite.
     """
     cdef int N = PCs.shape[0], d = PCs.shape[1]
+    cdef const char* base = <const char*> <size_t> PCs.ctypes.data
+    cdef ptrdiff_t step = PCs.strides[0]
+    cdef bint dbl = PCs.dtype.itemsize == 8
     cdef int nblk = (N + bs - 1) / bs
     cdef int i, j, p, q, s, e, b, k, bad = 0, half = 1
     cdef unsigned long long key = mix(seed * <unsigned long long> 0x2545F4914F6CDD1D + 1234567)
@@ -299,7 +353,7 @@ def prepare(const float[:, ::1] PCs, const int[::1] batch, const int B,
     cdef int* perm = <int*> malloc(<size_t> N * sizeof(int))
     cdef int* cur
     cdef float* row
-    cdef const float* src
+    cdef float* zrow
     if perm == NULL:
         raise MemoryError()
     with nogil:
@@ -327,26 +381,27 @@ def prepare(const float[:, ::1] PCs, const int[::1] batch, const int B,
             free(cur)
         # the rows, fetched from wherever the order says (hence the prefetch)
         with parallel(num_threads=num_threads):
-            row = <float*> malloc(<size_t> d * sizeof(float))
+            row = <float*> malloc(<size_t> 2 * d * sizeof(float))
+            zrow = row + d
             for p in prange(N, schedule='static'):
                 if p + 8 < N:
-                    prefetch_row(&PCs[order[p + 8], 0], d)
-                src = &PCs[order[p], 0]
+                    prefetch_row(base, step, dbl, order[p + 8], d)
+                fetch_row(base, step, dbl, order[p], d, row)
                 norm = 0
                 for j in range(d):
-                    norm = norm + src[j] * src[j]
+                    norm = norm + row[j] * row[j]
                 if not (norm > 0 and norm < <float> 3e38):
                     bad |= 1
                 norm = <float> 1 / sqrt(norm)
                 if h16:
-                    float_to_half(&Ph[p, 0], src, d)
+                    float_to_half(&Ph[p, 0], row, d)
                     for j in range(d):
-                        row[j] = src[j] * norm
-                    float_to_half(&Zh[p, 0], row, d)
+                        zrow[j] = row[j] * norm
+                    float_to_half(&Zh[p, 0], zrow, d)
                 else:
-                    memcpy(&P[p, 0], src, <size_t> d * sizeof(float))
+                    memcpy(&P[p, 0], row, <size_t> d * sizeof(float))
                     for j in range(d):
-                        Z[p, j] = src[j] * norm
+                        Z[p, j] = row[j] * norm
             free(row)
     free(perm)
     return bad
@@ -390,7 +445,108 @@ cdef inline void mm_apply(int kl, float* Z, const float* R, int n, int d, int K,
         sgemm(&tN, &tN, &d, &n, &K, &neg1, <float*> W, &d, <float*> R, &Kp, &one, Z, &d)
 
 
-def run(const float[:, ::1] PCs, const float[:, ::1] P, const unsigned short[:, ::1] Ph,
+def kmeans(const float[:, ::1] X, float[:, ::1] Y, const int max_iter, const float tol,
+           const unsigned long long seed, const int num_threads):
+    """
+    Lloyd's k-means on the rows of `X` (unit length), the way the GPU version
+    does it: the rows of `Y` (clusters x PCs) start as distinct random rows of
+    `X` and end as the centroids (the means of their cells; a cluster that
+    loses all its cells keeps its centroid). Stops when the sum of squared
+    distances falls by less than `tol`, relatively, or after `max_iter`
+    iterations; returns how many it did.
+
+    The assignment step is the product of the main loop (`mm_dot`), on chunks
+    in parallel; the result is repeatable for a given seed and number of
+    threads.
+    """
+    cdef int M = X.shape[0], d = X.shape[1], K = Y.shape[0], T = num_threads
+    cdef int kl = kernel_level()
+    cdef int Kp = gk_pad(kl, K) if kl else K
+    cdef int CH = 256, nch = (M + CH - 1) / CH
+    cdef int i, j, k, t, ch, s, n, a, it = 0, q
+    cdef float m, v, one = 1
+    cdef double tot, old = -1
+    cdef float* rb
+    cdef float* r
+    cdef float* cs
+    cdef const float* x
+    cdef unsigned long long state = seed * <unsigned long long> 0x9E3779B97F4A7C15 + 0x1234567
+    cdef bint dup
+    cdef float[:, ::1] Yt = _aligned((d, Kp), zero=True)
+    cdef float[::1] cn = np.zeros(K, np.float32)                  # half the squared norms
+    cdef float[:, ::1] Rbuf = _aligned((T, CH * Kp), zero=True)
+    cdef float[:, ::1] Csum = np.zeros((T, K * d), np.float32)    # per thread: sums, counts,
+    cdef float[:, ::1] cnt = np.zeros((T, K), np.float32)
+    cdef double[:, ::1] best = np.zeros((T, 8), np.float64)       # ... and the sum of the best scores
+    cdef int[::1] pick = np.zeros(K, np.int32)
+    with nogil:
+        for k in range(K):   # K distinct random rows
+            while True:
+                state += <unsigned long long> 0x9E3779B97F4A7C15
+                pick[k] = <int> (((mix(state) >> 32) * <unsigned long long> M) >> 32)
+                dup = False
+                for q in range(k):
+                    if pick[q] == pick[k]:
+                        dup = True
+                if not dup:
+                    break
+            for j in range(d):
+                Y[k, j] = X[pick[k], j]
+        for it in range(1, max_iter + 1):
+            for k in range(K):
+                v = 0
+                for j in range(d):
+                    v = v + Y[k, j] * Y[k, j]
+                    Yt[j, k] = Y[k, j]
+                cn[k] = <float> 0.5 * v
+            with parallel(num_threads=T):
+                t = threadid()
+                memset(&Csum[t, 0], 0, <size_t> K * d * sizeof(float))
+                memset(&cnt[t, 0], 0, <size_t> K * sizeof(float))
+                best[t, 0] = 0
+                rb = &Rbuf[t, 0]
+                for ch in prange(nch, schedule='static'):
+                    s = ch * CH
+                    n = min(M, s + CH) - s
+                    mm_dot(kl, &X[s, 0], n, d, K, Kp, one, &Y[0, 0], &Yt[0, 0], rb)
+                    for i in range(n):
+                        # the nearest centroid: the largest x.c - |c|^2 / 2
+                        r = rb + <size_t> i * Kp
+                        m = r[0] - cn[0]
+                        a = 0
+                        for j in range(1, K):
+                            v = r[j] - cn[j]
+                            if v > m:
+                                m = v
+                                a = j
+                        best[t, 0] += m
+                        cnt[t, a] += 1
+                        cs = &Csum[t, a * d]
+                        x = &X[s + i, 0]
+                        for j in range(d):
+                            cs[j] = cs[j] + x[j]
+            tot = 0
+            for t in range(T):
+                tot += best[t, 0]
+            tot = M - 2 * tot   # sum of squared distances (the rows have unit length)
+            for k in range(K):
+                m = 0
+                for t in range(T):
+                    m = m + cnt[t, k]
+                if m > 0:
+                    m = <float> 1 / m
+                    for j in range(d):
+                        v = 0
+                        for t in range(T):
+                            v = v + Csum[t, k * d + j]
+                        Y[k, j] = v * m
+            if old >= 0 and old - tot < tol * old:
+                break
+            old = tot
+    return min(it, max_iter)
+
+
+def run(PCs, const float[:, ::1] P, const unsigned short[:, ::1] Ph,
         float[:, ::1] Z, unsigned short[:, ::1] Zh, const bint h16,
         const int[::1] order, const int[::1] lab, float[:, ::1] Y,
         float[:, ::1] out, const int B, const int bs, const int max_iter,
@@ -401,7 +557,8 @@ def run(const float[:, ::1] PCs, const float[:, ::1] P, const unsigned short[:, 
     """
     Harmony on the block-ordered arrays from `prepare()`; `Y` holds the
     k-means centroids on entry. Writes the corrected PCs to `out` in the
-    original cell order (`out` may be `PCs` itself). The first, penalty-free
+    original cell order (`out` may be `PCs` itself; `PCs` as for `prepare()`,
+    read again in the last pass with `h16`). The first, penalty-free
     pass visits only the first `first_blocks` blocks. Returns (iterations,
     converged).
     """
@@ -409,6 +566,9 @@ def run(const float[:, ::1] PCs, const float[:, ::1] P, const unsigned short[:, 
     # are converted a chunk at a time, in cache; the arithmetic is float32
     # either way, and the output is computed from the caller's own rows
     cdef int N = order.shape[0], d = Y.shape[1], K = Y.shape[0]
+    cdef const char* base = <const char*> <size_t> PCs.ctypes.data
+    cdef ptrdiff_t step = PCs.strides[0]
+    cdef bint dbl = PCs.dtype.itemsize == 8
     cdef int nblk = (N + bs - 1) / bs, T = num_threads
     cdef int CH = max(32, min(256, bs / (4 * T)))
     # kl: the kernels in use (see mm_dot). With them a thread's chunk of R has
@@ -436,6 +596,8 @@ def run(const float[:, ::1] PCs, const float[:, ::1] P, const unsigned short[:, 
     # starting a parallel region costs ~0.1 ms, more than the small loops over
     # (batches x clusters) take unless there are many batches
     cdef bint big = <long long> B * K > 30000
+    # (the penalty of a block is a vectorised loop: threads only pay off far later)
+    cdef bint huge = <long long> B * K > 1000000
     # Z is written with non-temporal stores when it is far too big for the cache anyway
     cdef bint stream = <long long> N * d * 4 > (<long long> 64 << 20)
     if n_clust < 2:
@@ -526,15 +688,15 @@ def run(const float[:, ::1] PCs, const float[:, ::1] P, const unsigned short[:, 
                     if it > 0:
                         # log diversity penalty for this block, from the counts
                         # without the block's own cells
-                        for k in prange(K, schedule='static', num_threads=T,
-                                        use_threads_if=big):
-                            cs_k = 0
-                            for b in range(B):
-                                cs_k = cs_k + max(O[b, k] - Oblk[q, b, k], <float> 0)
-                            for b in range(B):
-                                o = max(O[b, k] - Oblk[q, b, k], <float> 0)
-                                ex = Prb[b] * cs_k
-                                Lg[b, k] = th[b] * log((ex + <float> 1) / (o + ex + <float> 1))
+                        # (batch by batch, along the rows of O)
+                        for k in range(K):
+                            cs[k] = 0
+                        for b in range(B):
+                            for k in range(K):
+                                cs[k] += max(O[b, k] - Oblk[q, b, k], <float> 0)
+                        for b in prange(B, schedule='static', num_threads=T,
+                                        use_threads_if=huge):
+                            penalty_row(&Lg[b, 0], &O[b, 0], &Oblk[q, b, 0], &cs[0], Prb[b], th[b], K)
                     memset(&Ocur[0, 0], 0, <size_t> B * Kp * sizeof(float))
                     tn = omp_get_wtime(); tm[1] += tn - tl; tl = tn
                     with parallel(num_threads=T):
@@ -645,9 +807,8 @@ def run(const float[:, ::1] PCs, const float[:, ::1] P, const unsigned short[:, 
                                 elif final:
                                     for i in range(s, e):
                                         if i + 8 < e:
-                                            prefetch_row(&PCs[order[i + 8], 0], d)
-                                        memcpy(z2 + <size_t> (i - s) * d, &PCs[order[i], 0],
-                                               <size_t> d * sizeof(float))
+                                            prefetch_row(base, step, dbl, order[i + 8], d)
+                                        fetch_row(base, step, dbl, order[i], d, z2 + <size_t> (i - s) * d)
                                 else:
                                     half_to_float(z2, &Ph[s, 0], <size_t> n * d)
                                 r0 = s
@@ -768,13 +929,12 @@ def run(const float[:, ::1] PCs, const float[:, ::1] P, const unsigned short[:, 
                 for q in range(nblk):
                     obj += 2 * blkobj[q, 0] + sigma * blkobj[q, 1]
                 for k in range(K):
-                    cs_k = 0
-                    for b in range(B):
-                        cs_k = cs_k + O[b, k]
-                    cs[k] = cs_k
-                    for b in range(B):
-                        ex = Prb[b] * cs_k
-                        obj += sigma * th[b] * O[b, k] * log((O[b, k] + ex + <float> 1) / (ex + <float> 1))
+                    cs[k] = 0
+                for b in range(B):
+                    for k in range(K):
+                        cs[k] += O[b, k]
+                for b in range(B):
+                    obj += sigma * th[b] * diversity_row(&O[b, 0], &cs[0], Prb[b], K)
                 tn = omp_get_wtime(); tm[3] += tn - tl; tl = tn
                 if not tpass:
                     # `prev`: after the initial assignment, then after each
