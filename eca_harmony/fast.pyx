@@ -26,11 +26,16 @@ Results are repeatable for a given seed and number of threads.
 """
 from cython.parallel cimport parallel, prange, threadid
 from libc.stdlib cimport malloc, free
-from libc.string cimport memcpy, memset
+from libc.string cimport memcmp, memcpy, memset
 from libcpp.cmath cimport exp, log, sqrt, abs
+from libcpp.unordered_map cimport unordered_map
 from libcpp.vector cimport vector
+from cpython.ref cimport PyObject
+from cython.operator cimport dereference as deref
 from scipy.linalg.cython_blas cimport sgemm
 from openmp cimport omp_get_wtime
+
+from math import isnan as _py_isnan
 
 import numpy as np
 
@@ -166,6 +171,109 @@ cdef inline unsigned long long permute(unsigned long long i, unsigned long long 
         i = (l << half) | r
         if i < n:
             return i
+
+
+cdef inline size_t row_hash(const unsigned char* p, Py_ssize_t w) noexcept nogil:
+    cdef unsigned long long h = <unsigned long long> 1469598103934665603   # FNV-1a
+    cdef Py_ssize_t j
+    for j in range(w):
+        h = (h ^ p[j]) * <unsigned long long> 1099511628211
+    return <size_t> mix(h)
+
+
+def factorize_rows(const unsigned char[:, ::1] rows):
+    """
+    Rows of bytes (the items of a fixed-width string array) -> codes in order
+    of first appearance (int32), and the index of the first row of each
+    distinct one. A hash table, not a sort; a row equal to the one before it
+    (labels usually come in runs) is not even hashed.
+    """
+    cdef Py_ssize_t n = rows.shape[0], w = rows.shape[1], i
+    codes = np.empty(n, np.int32)
+    cdef int[::1] c = codes
+    cdef vector[Py_ssize_t] first
+    cdef vector[int] table
+    cdef size_t cap = 256, slot, u
+    cdef int code, prev = -1
+    cdef const unsigned char* p
+    table.assign(cap, -1)
+    with nogil:
+        for i in range(n):
+            p = &rows[i, 0]
+            if prev >= 0 and memcmp(p, &rows[first[prev], 0], w) == 0:
+                c[i] = prev
+                continue
+            slot = row_hash(p, w) & (cap - 1)
+            while True:
+                code = table[slot]
+                if code < 0:
+                    code = <int> first.size()
+                    first.push_back(i)
+                    table[slot] = code
+                    if first.size() * 2 > cap:  # keep it at most half full
+                        cap = cap * 4
+                        table.assign(cap, -1)
+                        for u in range(first.size()):
+                            slot = row_hash(&rows[first[u], 0], w) & (cap - 1)
+                            while table[slot] >= 0:
+                                slot = (slot + 1) & (cap - 1)
+                            table[slot] = <int> u
+                    break
+                if memcmp(p, &rows[first[code], 0], w) == 0:
+                    break
+                slot = (slot + 1) & (cap - 1)
+            c[i] = code
+            prev = code
+    return codes, np.array(first, dtype=np.intp)
+
+
+def factorize_objects(labels):
+    """
+    A contiguous 1D object array -> codes in order of first appearance (int32),
+    and the list of the distinct labels. A dict, not a sort; an object met
+    before is recognised by its address without being hashed again (the
+    strings of an array that came from a pandas Categorical are few objects,
+    many times each).
+    """
+    # (read through the data pointer: an object memoryview refuses the
+    # read-only arrays that pandas hands out)
+    cdef Py_ssize_t n = labels.shape[0], i
+    cdef PyObject** lab = <PyObject**> <size_t> labels.ctypes.data
+    codes = np.empty(n, np.int32)
+    cdef int[::1] c = codes
+    cdef dict seen = {}
+    cdef list uniques = []
+    cdef unordered_map[size_t, int] by_address
+    cdef unordered_map[size_t, int].iterator it
+    cdef object x, v
+    cdef size_t address, previous = 0
+    cdef int code = -1
+    for i in range(n):
+        x = <object> lab[i]
+        address = <size_t> lab[i]
+        if address == previous:
+            c[i] = code
+            continue
+        it = by_address.find(address)
+        if it != by_address.end():
+            code = deref(it).second
+        else:
+            v = seen.get(x)
+            if v is None:
+                # (math.isnan: this module is built with -ffast-math, under
+                # which a C-level NaN test is compiled away)
+                if x is None or (isinstance(x, float) and _py_isnan(x)):
+                    raise ValueError('batch_labels contains missing values')
+                code = len(uniques)
+                seen[x] = code
+                uniques.append(x)
+            else:
+                code = v
+            if by_address.size() < 65536:
+                by_address[address] = code
+        c[i] = code
+        previous = address
+    return codes, uniques
 
 
 def prepare(const float[:, ::1] PCs, const int[::1] batch, const int B,

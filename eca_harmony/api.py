@@ -20,6 +20,7 @@ from .cyutils import NumaBuffer
 from .brisc_kernel import harmony, normalize_rows
 from .kmeans import kmeans
 from . import fast as _fast
+from ._labels import factorize as _factorize
 
 __all__ = ['eharmonize', 'brisc_harmonize', 'numa_zeros']
 
@@ -78,26 +79,6 @@ def _physical_cores() -> int:
         return os.cpu_count() or 1
 
 
-def _factorize(labels: np.ndarray) -> tuple[np.ndarray, int]:
-    """
-    Labels -> codes 0, 1, 2, ... in sorted label order (what
-    `np.unique(labels, return_inverse=True)` gives), as a C-contiguous int32
-    array, plus the number of distinct labels. Integer labels spanning a small
-    range take a counting pass instead of a sort, which matters for millions
-    of cells (10M labels: 0.1 s instead of 2.5 s).
-    """
-    n = len(labels)
-    if n and labels.dtype.kind in 'iu':
-        lo, hi = int(labels.min()), int(labels.max())
-        if hi - lo < 4 * n + 1024:
-            shifted = (labels - lo).astype(np.intp, copy=False)
-            present = np.bincount(shifted, minlength=hi - lo + 1) > 0
-            codes = np.cumsum(present, dtype=np.int32) - 1
-            return np.ascontiguousarray(codes[shifted]), int(codes[-1]) + 1
-    uniq, codes = np.unique(labels, return_inverse=True)
-    return np.ascontiguousarray(codes.ravel(), dtype=np.int32), len(uniq)
-
-
 def eharmonize(PCs: np.ndarray,
                batch_labels: np.ndarray | list,
                *,
@@ -154,11 +135,10 @@ def eharmonize(PCs: np.ndarray,
     num_cells, num_PCs = PCs.shape
     if num_cells >= 2**31 - 1:
         raise ValueError('too many cells')
-    batch_labels = np.asarray(batch_labels)
-    if batch_labels.ndim != 1 or len(batch_labels) != num_cells:
+    codes, num_batches = _factorize(batch_labels)
+    if len(codes) != num_cells:
         raise ValueError(f'batch_labels must be 1D with length {num_cells:,} '
                          f'(the number of rows of PCs)')
-    codes, num_batches = _factorize(batch_labels)
     if num_clusters is None:
         num_clusters = max(min(100, int(round(num_cells / 30))), 1)
     num_clusters = _check_int(num_clusters, 'num_clusters', 1)

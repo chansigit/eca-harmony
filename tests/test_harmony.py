@@ -174,13 +174,50 @@ def test_fast_input_validation():
 def test_factorize_matches_unique():
     from eca_harmony.api import _factorize
     rng = np.random.default_rng(0)
+    words = np.array(['b', 'a', 'c', 'batch10', 'batch9', ''])
     for labels in (rng.integers(-5, 40, 1000), rng.integers(0, 10**12, 1000),
                    rng.integers(0, 3, 1000).astype(np.uint8),
-                   np.array(['b', 'a', 'c'])[rng.integers(0, 3, 1000)],
+                   rng.integers(0, 2, 1000).astype(bool),
+                   words[rng.integers(0, 6, 1000)],                   # <U7
+                   words[rng.integers(0, 6, 1000)].astype('S'),       # bytes
+                   words[rng.integers(0, 6, 1000)].astype(object),    # Python strings
+                   np.sort(words[rng.integers(0, 6, 1000)]),          # in runs
+                   np.array([f'sample{i % 700}' for i in range(5000)]),  # many labels: the table grows
+                   np.array([f'sample{i % 700}' for i in range(5000)], dtype=object),
+                   np.array([3, 'x', 3.0, 'y', 'x'], dtype=object)[[0, 2, 0, 2, 2]],
                    rng.normal(size=50).round(1)):
         uniq, inv = np.unique(labels, return_inverse=True)
         codes, n = _factorize(labels)
-        assert n == len(uniq) and np.array_equal(codes, inv) and codes.dtype == np.int32
+        assert n == len(uniq) and np.array_equal(codes, inv.ravel()), labels.dtype
+        assert codes.dtype == np.int32 and codes.flags.c_contiguous
+        assert _factorize(labels[::-1])[1] == n and _factorize(list(labels))[1] == n
+    assert _factorize(np.array([], dtype='U3')) [1] == 0
+    for bad in (np.array(['a', None, 'b'], dtype=object), np.array(['a', np.nan], dtype=object)):
+        with pytest.raises(ValueError):
+            _factorize(bad)
+    with pytest.raises(ValueError):
+        _factorize(np.zeros((3, 2), int))
+
+
+def test_factorize_categorical():
+    pd = pytest.importorskip('pandas')
+    from eca_harmony.api import _factorize
+    from eca_harmony import eharmonize
+    rng = np.random.default_rng(1)
+    raw = np.array(['t3', 't1', 'unused', 't2', 't10'])[rng.choice([0, 1, 3, 4], 2000)]
+    uniq, inv = np.unique(raw, return_inverse=True)
+    # categories in an order of their own, one of them unused
+    cat = pd.Categorical(raw, categories=['t3', 'unused', 't10', 't1', 't2'])
+    for labels in (cat, pd.Series(cat), pd.Series(raw), pd.Series(raw).astype('category')):
+        codes, n = _factorize(labels)
+        assert n == len(uniq) and np.array_equal(codes, inv)
+    with pytest.raises(ValueError):
+        _factorize(pd.Categorical(['a', None, 'b']))
+    # and the embedding does not depend on how the labels are passed
+    PCs, batch, _ = make_data()
+    ref = eharmonize(PCs, batch, num_threads=2)
+    for labels in (pd.Series(batch), pd.Categorical(batch), list(batch), batch.astype(object)):
+        assert np.array_equal(eharmonize(PCs, labels, num_threads=2), ref)
 
 
 def _far_from_centroids(seed=0):

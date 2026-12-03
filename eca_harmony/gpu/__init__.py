@@ -212,19 +212,16 @@ def _wrap_out(out, shape):
 
 
 def _batch_codes(batch_labels, num_cells):
-    b = _to_host(batch_labels)
-    if b.ndim != 1 or len(b) != num_cells:
+    # the same label encoder as the CPU version (no sort of the cells; a
+    # pandas Categorical's codes as they are); GPU arrays of labels come to
+    # the host first
+    from .._labels import factorize
+    categorical = any(hasattr(holder, 'codes') and hasattr(holder, 'categories')
+                      for holder in (getattr(batch_labels, 'cat', None), batch_labels))
+    codes, num_batches = factorize(batch_labels if categorical else _to_host(batch_labels))
+    if len(codes) != num_cells:
         raise ValueError(f'batch_labels must be 1D with length {num_cells:,}')
-    if b.dtype.kind in 'iu' and b.size:
-        lo, hi = int(b.min()), int(b.max())
-        if lo >= 0 and hi < 1 << 20:  # small non-negative ints: O(N) path
-            counts = np.bincount(b, minlength=hi + 1)
-            if counts.all():
-                return np.ascontiguousarray(b, dtype=np.int32), hi + 1
-            remap = (np.cumsum(counts > 0) - 1).astype(np.int32)
-            return np.ascontiguousarray(remap[b]), int(remap[-1]) + 1
-    uniques, codes = np.unique(b, return_inverse=True)
-    return np.ascontiguousarray(codes.ravel(), dtype=np.int32), len(uniques)
+    return codes, num_batches
 
 
 def _default_clusters(N):
