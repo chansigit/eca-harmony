@@ -169,6 +169,79 @@ GK_T static void GK_DRV(apply)(float* Z, const float* R, long ldr, long n, int d
     }
     GK_FLUSH_OFF
 }
+
+// Soft assignments of n cells of one batch, in place. On entry the rows of R
+// (ld floats apart, padded with anything to a multiple of the vector width)
+// hold (2 / sigma) z.y; on exit, exp(. + L - their maximum) normalised to sum
+// 1, with zeros in the padding. L (the batch's log diversity penalty) and
+// `counts` (which gets the column sums of the new rows added) are padded like
+// the rows. Adds the cells' k-means and entropy terms of the objective to
+// acc[0] and acc[1].
+// The exponents are taken relative to the row's largest, so that the largest
+// term is exp(0) and a row cannot underflow to all zeros when sigma is small.
+// Done in three stages over groups of GK_SG cells: a cell's work is one long
+// dependency chain (maximum, exp, sum, divide), and staged like this the
+// chains of neighbouring cells overlap in the out-of-order window.
+#define GK_SG 16
+GK_T static void GK_DRV(softmax)(float* R, long ld, long n, int K, const float* L,
+                                 float* counts, float c, double* acc) {
+    const int nv = (K + GK_W - 1) / GK_W;
+    const float cinv = 1 / c;
+    const GK_MASK tail = GK_TAIL(K - (nv - 1) * GK_W);
+    const GK_VEC cv = GK_VSET1(c), low = GK_VSET1(-1e30f);
+    double kms = 0, ens = 0;
+    float mxs[GK_SG], nrs[GK_SG], kss[GK_SG], ess[GK_SG];
+    GK_FLUSH_ON
+    for (long i0 = 0; i0 < n; i0 += GK_SG) {
+        const int g = (int) (n - i0 < GK_SG ? n - i0 : GK_SG);
+        for (int i = 0; i < g; i++) {           // a = r + l, in place, and its maximum
+            float* r = R + (i0 + i) * ld;
+            GK_VEC mx = low;
+            for (int v = 0; v < nv; v++) {
+                GK_VEC a = GK_VADD(GK_VLOAD(r + GK_W * v), GK_VLOAD(L + GK_W * v));
+                if (v == nv - 1) a = GK_TAIL_SEL(tail, a, low);
+                GK_VSTORE(r + GK_W * v, a);
+                mx = GK_VMAX(mx, a);
+            }
+            mxs[i] = GK_HMAX(mx);
+        }
+        for (int i = 0; i < g; i++) {           // x = exp(a - max), and the row's sums
+            float* r = R + (i0 + i) * ld;
+            const GK_VEC m = GK_VSET1(mxs[i]);
+            GK_VEC n0 = GK_VZERO(), n1 = GK_VZERO(), ks = GK_VZERO(), es = GK_VZERO();
+            for (int v = 0; v < nv; v++) {
+                const GK_VEC a = GK_VLOAD(r + GK_W * v);
+                const GK_VEC am = GK_VSUB(a, m);
+                GK_VEC x = GK_VEXP(am);
+                if (v == nv - 1) x = GK_TAIL_ZERO(tail, x);
+                if (v & 1) n1 = GK_VADD(n1, x); else n0 = GK_VADD(n0, x);
+                // k-means term x (c - r), with c - r = c + l - a; entropy term x (a - max)
+                ks = GK_VFMA(x, GK_VSUB(GK_VADD(cv, GK_VLOAD(L + GK_W * v)), a), ks);
+                es = GK_VFMA(x, am, es);
+                GK_VSTORE(r + GK_W * v, x);
+            }
+            nrs[i] = GK_HSUM(GK_VADD(n0, n1));
+            kss[i] = GK_HSUM(ks);
+            ess[i] = GK_HSUM(es);
+        }
+        for (int i = 0; i < g; i++) {           // normalise; column sums
+            float* r = R + (i0 + i) * ld;
+            const float inv = 1 / nrs[i];
+            const GK_VEC iv = GK_VSET1(inv);
+            for (int v = 0; v < nv; v++) {
+                const GK_VEC x = GK_VMUL(GK_VLOAD(r + GK_W * v), iv);
+                GK_VSTORE(r + GK_W * v, x);
+                GK_VSTORE(counts + GK_W * v, GK_VADD(GK_VLOAD(counts + GK_W * v), x));
+            }
+            kms += kss[i] * inv * cinv;
+            ens += ess[i] * inv - __builtin_logf(nrs[i]);
+        }
+    }
+    GK_FLUSH_OFF
+    acc[0] += kms;
+    acc[1] += ens;
+}
+#undef GK_SG
 #undef GK_FULL
 #undef GK_ONE
 #undef GK_CASES

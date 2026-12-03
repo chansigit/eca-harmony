@@ -26,30 +26,32 @@ an RTX 3090 (24 GB).
 
 | dataset | cells | batches | harmonypy 2.1 | brisc | **eca (CPU)** | **eca (GPU)** | rapids-singlecell 0.18 |
 |---|---|---|---|---|---|---|---|
-| dkd | 39k | 11 | 0.81 s | 173 ms | **43 ms** | **5.9 ms** | 94 ms |
-| gtex_v9 | 208k | 15 | 2.03 s | 554 ms | **158 ms** | **19.6 ms** | 263 ms |
-| hypomap | 384k | 24 | 3.06 s | 560 ms | **177 ms** | **20.5 ms** | 412 ms |
-| immune_cell_atlas | 325k | 12 | 2.53 s | 513 ms | **153 ms** | **22.0 ms** | 352 ms |
-| mouse_pancreas_atlas | 291k | 56 | 3.93 s | 503 ms | **146 ms** | **19.8 ms** | 342 ms |
+| dkd | 39k | 11 | 0.81 s | 173 ms | **30 ms** | **5.9 ms** | 94 ms |
+| gtex_v9 | 208k | 15 | 2.03 s | 554 ms | **93 ms** | **19.6 ms** | 263 ms |
+| hypomap | 384k | 24 | 3.06 s | 560 ms | **120 ms** | **20.5 ms** | 412 ms |
+| immune_cell_atlas | 325k | 12 | 2.53 s | 513 ms | **104 ms** | **22.0 ms** | 352 ms |
+| mouse_pancreas_atlas | 291k | 56 | 3.93 s | 503 ms | **102 ms** | **19.8 ms** | 342 ms |
 
 ### Real data: peak memory (input not counted)
 
-Host memory for the CPU methods, GPU memory for the GPU methods.
+Host memory for the CPU methods, GPU memory for the GPU methods. The CPU
+figure includes the result array (the same size as the input); with
+`out=PCs` (correction in place) it is 78 MiB on hypomap.
 
 | dataset | input | brisc | **eca (CPU)** | **eca (GPU)** | rapids-singlecell |
 |---|---|---|---|---|---|
-| dkd | 7 MiB | 47 MiB | **55 MiB** | **72 MiB** | 68 MiB |
-| gtex_v9 | 40 MiB | 184 MiB | **176 MiB** | **286 MiB** | 298 MiB |
-| hypomap | 73 MiB | 311 MiB | **298 MiB** | **516 MiB** | 684 MiB |
-| immune_cell_atlas | 62 MiB | 269 MiB | **255 MiB** | **438 MiB** | 460 MiB |
-| mouse_pancreas_atlas | 55 MiB | 245 MiB | **241 MiB** | **400 MiB** | 388 MiB |
+| dkd | 7 MiB | 47 MiB | **33 MiB** | **72 MiB** | 68 MiB |
+| gtex_v9 | 40 MiB | 184 MiB | **105 MiB** | **286 MiB** | 298 MiB |
+| hypomap | 73 MiB | 311 MiB | **176 MiB** | **516 MiB** | 684 MiB |
+| immune_cell_atlas | 62 MiB | 269 MiB | **152 MiB** | **438 MiB** | 460 MiB |
+| mouse_pancreas_atlas | 55 MiB | 245 MiB | **140 MiB** | **400 MiB** | 388 MiB |
 
 ### Large inputs (synthetic data)
 
 | cells | brisc | **eca (CPU)** | **eca (GPU)** | rapids-singlecell |
 |---|---|---|---|---|
-| 1M | 2.40 s | **0.49 s** | **0.09 s** | 0.77 s |
-| 10M | 22.8 s | **4.3 s** | **0.62 s** | 3.27 s |
+| 1M | 2.40 s | **0.35 s** | **0.09 s** | 0.77 s |
+| 10M | 22.8 s | **3.4 s** | **0.62 s** | 3.27 s |
 | 24M | | | **1.9 s** | |
 | 40M | | | **2.9 s** | |
 
@@ -84,7 +86,10 @@ methods to within seed-to-seed noise. On hypomap, for example, they are about
   slightly lower purity (0.970 against 0.979 for the others).
 - This card clocks down when warm; GPU times vary by about 10%.
 - The CPU times use the AVX-512 kernels (see "Why it is fast"), which this
-  machine has. With the BLAS instead, the same code takes 8-18% longer here.
+  machine has. Without them (the BLAS and a compiled loop) the same code
+  takes 17-50% longer here.
+- The batch labels were integers. Strings cost 2-18 ms more at 400,000
+  cells, a pandas Categorical 1 ms.
 
 ## Install
 
@@ -108,7 +113,13 @@ from eca_harmony import eharmonize
 
 Z = eharmonize(PCs, batch_labels)                           # (cells, PCs) float32
 Z, info = eharmonize(PCs, batch_labels, return_info=True)   # iterations, convergence, time per phase
+eharmonize(PCs, batch_labels, out=PCs)                      # corrected in place: least memory
 ```
+
+`batch_labels` is one label per cell of any type: integers, strings, or a
+pandas Categorical / categorical Series (for example `adata.obs['batch']`),
+whose codes are used as they are. With `out=PCs` (a C-contiguous float32
+array) no second cells x PCs array is allocated.
 
 ### GPU
 
@@ -140,48 +151,58 @@ Both functions take the same parameters with the same defaults.
 | `num_clusters` | `min(100, cells / 30)` | number of clusters |
 | `max_iterations` | 10 | maximum number of Harmony iterations |
 | `tolerance` | 0.01 | converged when the objective changes by less than this, relatively |
-| `max_clustering_iterations` | 2 | clustering passes per Harmony iteration |
+| `max_clustering_iterations` | 2 | clustering passes per Harmony iteration (CPU: at least 2) |
 | `block_proportion` | 0.1 | fraction of the cells updated at a time |
 | `precision` | `'auto'` | `'half'`, `'float32'` or `'auto'`; see below |
 | `seed` | 0 | random seed |
 
 ## Half-precision storage
 
-The two largest working arrays (the normalised PCs and the cells x clusters
-soft assignments) are stored as float16 by default. The input, the correction
-and the output are always float32, and the arithmetic accumulates in float32.
+The large working arrays are stored as float16 by default: on the CPU a copy
+of the PCs and the normalised PCs, both in block order; on the GPU the
+normalised PCs and the cells x clusters soft assignments. The arithmetic
+accumulates in float32, and the output is computed from the float32 input.
 
 | | CPU | GPU |
 |---|---|---|
 | speed | same as float32 (within 3%) | about 18% faster |
-| memory | 300 bytes per cell less | 340 bytes per cell (float32: 640) |
+| working memory per cell (50 PCs, 100 clusters) | 208 bytes (float32: 408) | 340 bytes (float32: 640) |
 | needs | F16C (any x86-64 with AVX2) | tensor cores (RTX 20 series and later) |
 
-`precision='auto'` uses half precision where the hardware supports it and
-falls back to float32 otherwise. The result differs from float32's by
-0.02-0.2%, against 1.3-5.9% between two seeds; the integration metrics do not
-change.
+On the CPU the result array (200 bytes per cell) comes on top unless the
+input is corrected in place. `precision='auto'` uses half precision where the
+hardware supports it and falls back to float32 otherwise. The result differs
+from float32's by 0.02-0.2%, against 1.3-5.9% between two seeds; the
+integration metrics do not change.
 
 ## Why it is fast
 
 - **Memory is read in order.** The cells are physically reordered into random
   blocks, each sorted by batch, so every pass reads and writes sequentially
   instead of fetching one random row per cell.
-- **No repeated work.** The diversity penalty is computed once per block; the
-  soft assignments are only stored on the last clustering pass of an
-  iteration, and the sums the correction needs are taken in that same pass;
-  each iteration starts from the previous one's soft assignments (as the
-  original Harmony does).
+- **No repeated work.** The diversity penalty is computed once per block, and
+  each iteration starts from the previous one's centroids and counts.
 - **Centroids are updated after every block**, so an iteration needs 2
   clustering passes rather than 4.
-- **Hand-written matrix kernels (CPU).** On x86-64 Linux the three matrix
-  products of the loop use kernels written for these narrow shapes
-  (`gemm_kernels.h`) instead of the BLAS. With AVX-512 they are 1.1-1.5x
-  faster than OpenBLAS on these shapes, 8-18% end to end. With AVX2 only
-  they are 1.05-1.25x faster on the products themselves, which does not show
-  end to end (-2% to +5%, within noise). The choice is made at run time, so the same
-  build runs everywhere; other machines use the BLAS that SciPy ships.
-  `ECA_HARMONY_KERNELS=blas` (or `avx2`) overrides it.
+- **The soft assignments are never stored (CPU).** The cells x clusters
+  matrix is the largest array of Harmony. Here a chunk of it lives in cache
+  while its sums are taken, and the correction is applied to it there: the
+  ridge regression is fitted on the sums of one clustering pass and applied to
+  the soft assignments of the next. No pass writes that matrix out or reads
+  it back, and the first, penalty-free pass only visits enough blocks to
+  estimate the cluster sizes.
+- **Hand-written kernels (CPU).** On x86-64 Linux the inner loop (three matrix
+  products on narrow shapes, and the softmax with its 100 exponentials per
+  cell, which costs more than any of the products) uses kernels written for
+  it (`gemm_kernels.h`) instead of the BLAS and a compiled loop. With AVX-512
+  that is 17-50% faster end to end, with AVX2 only 13-20%. The choice is
+  made at run time, so the same build runs everywhere; other machines use the
+  BLAS that SciPy ships. `ECA_HARMONY_KERNELS=blas` (or `avx2`) overrides it.
+- **The labels are not sorted.** Turning string batch labels into codes by
+  sorting them (`np.unique`) takes 0.2 s for the object strings of 400,000
+  cells, more than the rest of the CPU run and several times the GPU run. A
+  hash table does it in 2-18 ms, and a pandas Categorical's codes are used as
+  they are.
 - **GPU**: the whole pipeline (ordering, k-means, clustering, correction) runs
   on the GPU, the matrix products use cuBLAS and the tensor cores, and the
   correction works in chunks to save memory.
@@ -198,14 +219,21 @@ change.
   arithmetic, another order. The kernels were only run on one Intel CPU
   (i9-10900X); the AVX2 figures come from that CPU with the build and
   OpenBLAS restricted to Haswell instructions, not from an AVX2-only machine.
+- **The CPU version fits the correction one pass early.** The ridge
+  regression uses the soft assignments of the pass before the last and is
+  applied to those of the last pass (which is why it needs at least two
+  passes per iteration), and convergence is tested one pass before the end of
+  an iteration. Against fitting and applying on the same pass, the embedding
+  differs by 0.05-1.9%, where another seed changes it by 0.5-4.7%; the
+  integration metrics agree within their seed-to-seed spread, and the number
+  of iterations is the same on most runs (one more or one fewer on some).
+  The GPU version still stores the soft assignments.
 - **Not bit-identical to brisc.** The difference is about that of another seed
-  (random numbers, initialisation and the carried-over soft assignments
+  (the random numbers, the initialisation and the order of the updates
   differ).
 - **GPU.** The library keeps global state: one call at a time, one GPU at a
   time. Buffers are kept between calls; `free_gpu_memory()` releases them.
   `device=` selects another card, but only device 0 has been tested.
-- **The CPU version uses one more copy of the PCs than brisc.** With thousands
-  of batches it takes a fallback path that only small tests cover.
 - `eca_harmony.gpu.pca_gpu` is a chunked GPU PCA; treat it as experimental.
 
 ## Tests

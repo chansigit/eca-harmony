@@ -1,6 +1,7 @@
-// Hand-written kernels for the three matrix products of the Harmony loop:
-// narrow matrices (a few dozen PCs, about 100 clusters) on which a general
-// BLAS spends much of its time packing. Any shape is handled.
+// Hand-written kernels for the inner loop of Harmony: its three matrix
+// products (narrow matrices, a few dozen PCs by about 100 clusters, on which a
+// general BLAS spends much of its time packing), and the softmax that turns
+// one of them into soft assignments. Any shape is handled.
 //
 // There is an AVX-512 and an AVX2 (+FMA) version of each, compiled for that
 // instruction set whatever the rest of the build targets, so one binary serves
@@ -88,6 +89,47 @@ static inline int gk_level() {
 #define GK_FLUSH_ON unsigned int gk_csr = _mm_getcsr(); _mm_setcsr(gk_csr | 0x8040);
 #define GK_FLUSH_OFF _mm_setcsr(gk_csr);
 
+// exp(x), to about one unit in the last place, for x <= 88. Below about -87
+// the result is the smallest normal number (AVX2) or underflows towards zero
+// (AVX-512); the callers run with flush-to-zero on, so nothing denormal comes
+// out of it.
+#define GK_EXP_BODY(V, SET1, MUL, FMA, FNMA, ADD, ROUND) \
+    V n = ROUND(MUL(x, SET1(1.44269504088896341f))); \
+    V r = FNMA(n, SET1(0.693145751953125f), x); \
+    r = FNMA(n, SET1(1.428606765330187045e-06f), r); \
+    V r2 = MUL(r, r); \
+    V p01 = FMA(SET1(1.9875691500e-4f), r, SET1(1.3981999507e-3f)); \
+    V p23 = FMA(SET1(8.3334519073e-3f), r, SET1(4.1665795894e-2f)); \
+    V p45 = FMA(SET1(1.6666665459e-1f), r, SET1(5.0000001201e-1f)); \
+    V p = FMA(p01, MUL(r2, r2), FMA(p23, r2, p45)); \
+    p = FMA(p, r2, ADD(r, SET1(1.0f)));
+#define GK_ROUND512(a) _mm512_roundscale_ps(a, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC)
+#define GK_ROUND256(a) _mm256_round_ps(a, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC)
+__attribute__((target("avx512f"))) static inline __m512 gk512_exp(__m512 x) {
+    x = _mm512_max_ps(x, _mm512_set1_ps(-100.0f));
+    GK_EXP_BODY(__m512, _mm512_set1_ps, _mm512_mul_ps, _mm512_fmadd_ps, _mm512_fnmadd_ps,
+                _mm512_add_ps, GK_ROUND512)
+    return _mm512_scalef_ps(p, n);
+}
+__attribute__((target("avx2,fma"))) static inline __m256 gk256_exp(__m256 x) {
+    x = _mm256_max_ps(x, _mm256_set1_ps(-87.0f));
+    GK_EXP_BODY(__m256, _mm256_set1_ps, _mm256_mul_ps, _mm256_fmadd_ps, _mm256_fnmadd_ps,
+                _mm256_add_ps, GK_ROUND256)
+    // 2^n, n >= -126, built from its exponent bits
+    __m256i e = _mm256_slli_epi32(_mm256_add_epi32(_mm256_cvtps_epi32(n), _mm256_set1_epi32(127)), 23);
+    return _mm256_mul_ps(p, _mm256_castsi256_ps(e));
+}
+__attribute__((target("avx2,fma"))) static inline float gk256_hmax(__m256 v) {
+    __m128 a = _mm_max_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+    a = _mm_max_ps(a, _mm_movehl_ps(a, a));
+    return _mm_cvtss_f32(_mm_max_ss(a, _mm_shuffle_ps(a, a, 1)));
+}
+__attribute__((target("avx2,fma"))) static inline float gk256_hsum(__m256 v) {
+    __m128 a = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+    a = _mm_add_ps(a, _mm_movehl_ps(a, a));
+    return _mm_cvtss_f32(_mm_add_ss(a, _mm_shuffle_ps(a, a, 1)));
+}
+
 // ---- AVX-512: 32 registers of 16 floats. A full tile is about 28
 // accumulators plus the shared operands and one broadcast
 #define GK_PFX gk512_
@@ -107,6 +149,14 @@ static inline int gk_level() {
 #define GK_VADD(a, b) _mm512_add_ps(a, b)
 #define GK_VSUB(a, b) _mm512_sub_ps(a, b)
 #define GK_TAIL(rem) ((rem) >= 16 ? (__mmask16) 0xFFFF : (__mmask16) ((1u << (rem)) - 1))
+#define GK_VMAX(a, b) _mm512_max_ps(a, b)
+#define GK_VMUL(a, b) _mm512_mul_ps(a, b)
+#define GK_VEXP(a) gk512_exp(a)
+#define GK_HMAX(a) _mm512_reduce_max_ps(a)
+#define GK_HSUM(a) _mm512_reduce_add_ps(a)
+// `a` in the lanes of the tail mask, `b` / zero in the others
+#define GK_TAIL_SEL(m, a, b) _mm512_mask_blend_ps(m, b, a)
+#define GK_TAIL_ZERO(m, a) _mm512_maskz_mov_ps(m, a)
 #define GK_MAXK 7
 #define GK_MAXD 4
 #define GK_F1 8
@@ -134,6 +184,13 @@ static inline int gk_level() {
 #undef GK_VADD
 #undef GK_VSUB
 #undef GK_TAIL
+#undef GK_VMAX
+#undef GK_VMUL
+#undef GK_VEXP
+#undef GK_HMAX
+#undef GK_HSUM
+#undef GK_TAIL_SEL
+#undef GK_TAIL_ZERO
 #undef GK_MAXK
 #undef GK_MAXD
 #undef GK_F1
@@ -169,6 +226,13 @@ static const int32_t gk256_masks[16] = {-1, -1, -1, -1, -1, -1, -1, -1, 0, 0, 0,
 #define GK_VADD(a, b) _mm256_add_ps(a, b)
 #define GK_VSUB(a, b) _mm256_sub_ps(a, b)
 #define GK_TAIL(rem) _mm256_loadu_si256((const __m256i*) (gk256_masks + ((rem) >= 8 ? 0 : 8 - (rem))))
+#define GK_VMAX(a, b) _mm256_max_ps(a, b)
+#define GK_VMUL(a, b) _mm256_mul_ps(a, b)
+#define GK_VEXP(a) gk256_exp(a)
+#define GK_HMAX(a) gk256_hmax(a)
+#define GK_HSUM(a) gk256_hsum(a)
+#define GK_TAIL_SEL(m, a, b) _mm256_blendv_ps(b, a, _mm256_castsi256_ps(m))
+#define GK_TAIL_ZERO(m, a) _mm256_and_ps(a, _mm256_castsi256_ps(m))
 #define GK_MAXK 3
 #define GK_MAXD 3
 #define GK_F1 12
@@ -192,6 +256,11 @@ static inline void gk_apply(int level, float* Z, const float* R, long ldr, long 
     if (level == 2) gk512_apply(Z, R, ldr, n, d, K, W, ldw);
     else gk256_apply(Z, R, ldr, n, d, K, W, ldw);
 }
+static inline void gk_softmax(int level, float* R, long ld, long n, int K, const float* L,
+                              float* counts, float c, double* acc) {
+    if (level == 2) gk512_softmax(R, ld, n, K, L, counts, c, acc);
+    else gk256_softmax(R, ld, n, K, L, counts, c, acc);
+}
 #pragma GCC diagnostic pop
 #else
 static inline int gk_level() { return 0; }
@@ -199,5 +268,6 @@ static inline int gk_pad(int, int K) { return K; }
 static inline void gk_dot(int, const float*, long, int, const float*, int, float*, long, int) {}
 static inline void gk_sum(int, const float*, const float*, long, long, int, int, float*, int) {}
 static inline void gk_apply(int, float*, const float*, long, long, int, int, const float*, long) {}
+static inline void gk_softmax(int, float*, long, long, int, const float*, float*, float, double*) {}
 #endif
 #endif

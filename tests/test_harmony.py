@@ -280,15 +280,15 @@ def test_fast_half_precision():
 
 
 @pytest.mark.parametrize('kernels', ['auto', 'avx2'])
-@pytest.mark.parametrize('n_pcs,num_clusters,fuse,precision', [
-    (20, None, True, 'float32'), (50, 100, True, 'float32'),
-    (50, 100, False, 'float32'), (7, 37, True, 'float32'),
-    (70, 130, False, 'float32'), (33, 16, True, 'float32'),
-    (50, 100, True, 'half'), (21, 43, False, 'half')])
-def test_kernels_match_blas(kernels, n_pcs, num_clusters, fuse, precision, monkeypatch):
-    # the hand-written kernels (gemm_kernels.h) against the BLAS they replace:
-    # same arithmetic in another order. Odd shapes exercise the tails, the
-    # single-row tiles and the column blocks; `fuse` picks the correction's path
+@pytest.mark.parametrize('n_pcs,num_clusters,precision', [
+    (20, None, 'float32'), (50, 100, 'float32'), (7, 37, 'float32'),
+    (70, 130, 'float32'), (33, 16, 'float32'), (50, 100, 'half'),
+    (21, 43, 'half')])
+def test_kernels_match_blas(kernels, n_pcs, num_clusters, precision, monkeypatch):
+    # the hand-written kernels (gemm_kernels.h: three matrix products and the
+    # softmax) against the BLAS and the compiled loop they replace: the same
+    # arithmetic in another order. Odd shapes exercise the tails, the
+    # single-row tiles and the column blocks
     import eca_harmony.fast as fast
     from eca_harmony import eharmonize
     monkeypatch.delenv('ECA_HARMONY_KERNELS', raising=False)
@@ -300,7 +300,6 @@ def test_kernels_match_blas(kernels, n_pcs, num_clusters, fuse, precision, monke
         pytest.skip('no float16 support in this build')
     assert level == (1 if kernels == 'avx2' else 2)
     PCs, batch, _ = make_data(n_per=3000, n_pcs=n_pcs)
-    monkeypatch.setattr(fast, 'fuse_limit_mb', 512 if fuse else 0)
     out = {}
     for k in kernels, 'blas':
         monkeypatch.setattr(fast, 'kernels', k)
@@ -320,3 +319,88 @@ def test_kernels_switches(monkeypatch):
     monkeypatch.setenv('ECA_HARMONY_KERNELS', 'nonsense')
     with pytest.raises(ValueError):
         fast.kernel_level()
+
+
+def _many_batches(seed=0, n=6000, num_batches=60, n_pcs=20):
+    # batches of very different sizes, some of a handful of cells: with several
+    # threads, many batches per chunk and batches shared between threads
+    rng = np.random.default_rng(seed)
+    sizes = rng.dirichlet(np.full(num_batches, 0.3))
+    batch = rng.choice(num_batches, n, p=sizes)
+    batch[:num_batches] = np.arange(num_batches)       # every batch occurs
+    celltype = rng.integers(0, 4, n)
+    PCs = (rng.normal(0, 5, (4, n_pcs))[celltype] + rng.normal(0, 2, (num_batches, n_pcs))[batch] +
+           rng.normal(0, 1, (n, n_pcs))).astype(np.float32)
+    return PCs, batch, celltype
+
+
+@pytest.mark.parametrize('precision', ['float32', 'half'])
+def test_thread_counts_agree(precision):
+    # the per-batch sums are put together differently for every number of
+    # threads (which batches a thread shares with its neighbours); the sums
+    # themselves must not depend on it beyond rounding
+    import eca_harmony.fast as fast
+    from eca_harmony import eharmonize
+    if precision == 'half' and not fast.half_supported():
+        pytest.skip('no float16 support in this build')
+    PCs, batch, celltype = _many_batches()
+    ref = eharmonize(PCs, batch, num_threads=1, precision=precision)
+    assert knn_purity(ref, celltype) > 0.9
+    scale = np.abs(ref).max()
+    for num_threads in (2, 3, 7, 16):
+        Z = eharmonize(PCs, batch, num_threads=num_threads, precision=precision)
+        assert np.abs(Z - ref).max() < (2e-3 if precision == 'float32' else 2e-2) * scale, num_threads
+        assert np.array_equal(Z, eharmonize(PCs, batch, num_threads=num_threads, precision=precision))
+
+
+def test_out_and_in_place():
+    from eca_harmony import eharmonize
+    PCs, batch, _ = make_data()
+    for precision in ('float32', 'auto'):
+        ref = eharmonize(PCs, batch, num_threads=3, precision=precision)
+        buf = np.empty_like(PCs)
+        assert eharmonize(PCs, batch, num_threads=3, precision=precision, out=buf) is buf
+        assert np.array_equal(buf, ref)
+        work = PCs.copy()
+        assert eharmonize(work, batch, num_threads=3, precision=precision, out=work) is work
+        assert np.array_equal(work, ref)
+    for bad in (np.empty(PCs.shape, np.float64), np.empty((len(PCs), 3), np.float32),
+                np.empty_like(PCs)[:, ::-1], PCs.tolist()):
+        with pytest.raises(ValueError):
+            eharmonize(PCs, batch, out=bad)
+    with pytest.raises(ValueError):   # overlapping, but not the same rows
+        big = np.zeros((len(PCs) + 1, PCs.shape[1]), np.float32)
+        big[:-1] = PCs
+        eharmonize(big[:-1], batch, out=big[1:])
+    with pytest.raises(ValueError):   # cannot correct a float64 array in place
+        PCs64 = PCs.astype(np.float64)
+        eharmonize(PCs64, batch, out=PCs64)
+
+
+def test_first_pass_on_a_few_blocks(monkeypatch):
+    # the first, penalty-free pass visits only some of the blocks when they are
+    # big enough: the integration must be as good as when it visits all
+    import eca_harmony.api as api
+    from eca_harmony import eharmonize
+    PCs, batch, celltype = make_data(n_per=30000)
+    result, mixing = {}, {}
+    for cells_per_cluster in (10, 10**9):
+        monkeypatch.setattr(api, '_FIRST_PASS_CELLS_PER_CLUSTER', cells_per_cluster)
+        Z, info = eharmonize(PCs, batch, num_threads=4, num_clusters=20, return_info=True)
+        idx = np.random.default_rng(0).choice(len(Z), 3000, replace=False)
+        result[cells_per_cluster] = Z
+        mixing[cells_per_cluster] = knn_purity(Z[idx], batch[idx])
+        assert knn_purity(Z[idx], celltype[idx]) > 0.95
+        assert mixing[cells_per_cluster] < 0.85
+    assert abs(mixing[10] - mixing[10**9]) < 0.02
+    assert not np.array_equal(result[10], result[10**9])
+    assert np.abs(result[10] - result[10**9]).mean() < 0.05 * np.abs(result[10]).mean()
+
+
+def test_needs_two_clustering_passes():
+    from eca_harmony import eharmonize
+    PCs, batch, _ = make_data()
+    with pytest.raises(ValueError):
+        eharmonize(PCs, batch, max_clustering_iterations=1)
+    Z = eharmonize(PCs, batch, max_clustering_iterations=3, num_threads=2)
+    assert np.isfinite(Z).all()

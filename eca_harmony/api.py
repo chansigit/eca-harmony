@@ -24,6 +24,9 @@ from ._labels import factorize as _factorize
 
 __all__ = ['eharmonize', 'brisc_harmonize', 'numa_zeros']
 
+# cells per cluster that the first assignment pass of `eharmonize` looks at
+_FIRST_PASS_CELLS_PER_CLUSTER = 300
+
 
 def numa_zeros(shape, dtype=np.float64, *, num_threads: int) -> np.ndarray:
     """NUMA-aware drop-in replacement for `np.zeros()` (from brisc/utils.py)."""
@@ -96,39 +99,51 @@ def eharmonize(PCs: np.ndarray,
                kmeans_sample: int | None = None,
                seed: int = 0,
                precision: str = 'auto',
+               out: np.ndarray | None = None,
                verbose: bool = False,
                return_info: bool = False,
                num_threads: int | None = -1):
     """
-    Harmony (the Harmony2 model, as in brisc) on a matrix of PCs. The same
-    model as brisc's own code (`eca_harmony._brisc.harmonize`), in an
-    implementation
-    laid out like the GPU version (see `fast.pyx`): the cells are physically
-    reordered once into random blocks sorted by batch, so that every pass
-    reads memory sequentially. Arguments and defaults match
-    `eca_harmony.gpu.eharmonize_gpu` (2 clustering iterations per Harmony
+    Harmony (the Harmony2 model, as in brisc) on a matrix of PCs, in an
+    implementation laid out like the GPU version (see `fast.pyx`): the cells
+    are physically reordered once into random blocks sorted by batch, so that
+    every pass reads memory sequentially, and the cells x clusters soft
+    assignments are never stored. Arguments and defaults match
+    `eca_harmony.gpu.eharmonize_gpu` (2 clustering passes per Harmony
     iteration, 10% blocks, centroids updated after every block, k-means
     initialisation on a sample of 500 cells per cluster).
 
-    The embedding differs from brisc's by about as much as a
-    different seed does. Needs one more (num_cells x num_PCs) float32 array
-    of memory than brisc's. Results are repeatable for a given seed
-    and `num_threads`.
+    The embedding differs from brisc's own code's
+    (`eca_harmony._brisc.harmonize`) by about as much as a different seed
+    does. Results are repeatable for a given seed and `num_threads`.
+
+    batch_labels: one label per cell, of any type; a pandas Categorical or
+    categorical Series is used as it is.
+
+    max_clustering_iterations: at least 2 (the correction is fitted on one
+    pass and applied in the next).
 
     precision: 'float32', 'half' or 'auto'. With 'half' the two working
-    arrays (normalised PCs, cells x clusters soft assignments) are stored as
-    float16 and converted a chunk at a time; the arithmetic, the input and
-    the output stay float32. Saves 2 * (num_PCs + num_clusters) bytes per cell
-    (a quarter of the total at 50 PCs and 100 clusters); the result differs
-    from float32's by ~1e-3 relative, far less than between two seeds. Needs a
-    CPU with F16C (any x86-64 with AVX2); 'auto' = 'half' where available.
+    arrays (a copy of the PCs and the normalised PCs, both in block order) are
+    stored as float16 and converted a chunk at a time; the arithmetic is
+    float32 and the result is computed from the float32 input. Working
+    memory is then 4 * num_PCs bytes per cell instead of 8 * num_PCs; the
+    result differs from float32's by ~1e-3 relative, far less than between
+    two seeds. Needs a CPU with F16C (any x86-64 with AVX2); 'auto' = 'half'
+    where available.
+
+    out: where to write the result: a C-contiguous float32 array of the shape
+    of `PCs`. It may be `PCs` itself (if that is such an array), which is
+    then corrected in place and no second cells x PCs array is needed.
+    By default a new array.
 
     num_threads: -1 or None = one thread per physical core below two million
     cells, all logical CPUs above.
 
-    Returns the (num_cells, num_PCs) float32 corrected embedding (and, with
-    `return_info`, a dict with the iteration counts).
+    Returns the (num_cells, num_PCs) float32 corrected embedding (`out` if
+    given) and, with `return_info`, a dict with the iteration counts.
     """
+    PCs_given = PCs
     PCs = np.ascontiguousarray(PCs, dtype=np.float32)
     if PCs.ndim != 2:
         raise ValueError(f'PCs must be 2D, but has {PCs.ndim} dimensions')
@@ -147,7 +162,7 @@ def eharmonize(PCs: np.ndarray,
                          f'than the number of cells ({num_cells:,})')
     max_iterations = _check_int(max_iterations, 'max_iterations', 1)
     max_clustering_iterations = _check_int(max_clustering_iterations,
-                                           'max_clustering_iterations', 1)
+                                           'max_clustering_iterations', 2)
     num_kmeans_iterations = _check_int(num_kmeans_iterations,
                                        'num_kmeans_iterations', 1)
     block_proportion = _check_float(block_proportion, 'block_proportion',
@@ -161,6 +176,21 @@ def eharmonize(PCs: np.ndarray,
                          upper_open=True)
     sigma = _check_float(sigma, 'sigma', lower=0, lower_open=True)
     seed = _check_int(seed, 'seed', -2**63)
+    if out is not None:
+        if not (isinstance(out, np.ndarray) and out.dtype == np.float32 and
+                out.flags.c_contiguous and out.flags.writeable and
+                out.shape == PCs.shape):
+            raise ValueError(f'out must be a writeable C-contiguous float32 '
+                             f'array of shape {PCs.shape}')
+        same = out.ctypes.data == PCs.ctypes.data
+        if not same and np.may_share_memory(out, PCs):
+            raise ValueError('out may be PCs itself, but must not overlap it '
+                             'otherwise')
+        if not same and isinstance(PCs_given, np.ndarray) and \
+                np.may_share_memory(out, PCs_given):
+            raise ValueError('out is PCs, which is not a C-contiguous '
+                             'float32 array and so cannot be corrected in '
+                             'place')
     if num_threads is None or num_threads == -1:
         # Two threads per core only pay off once the data is far bigger than
         # the cache (measured: 12% faster at 10M cells, 10-40% slower below 1M)
@@ -184,18 +214,25 @@ def eharmonize(PCs: np.ndarray,
         raise ValueError("precision='half' needs a build with F16C")
     half = precision != 'float32' and _fast.half_supported()
 
+    # the working arrays, in block order: a copy of the PCs and the normalised
+    # PCs, both float16 with `half`
     order = np.empty(num_cells, np.int32)
     lab = np.empty(num_cells, np.int32)
-    P = np.empty((num_cells, num_PCs), np.float32)
     none32, none16 = np.empty((1, 1), np.float32), np.empty((1, 1), np.uint16)
-    Z = none32 if half else np.empty((num_cells, num_PCs), np.float32)
-    R = none32 if half else np.empty((num_cells, num_clusters), np.float32)
-    Zh = np.empty((num_cells, num_PCs), np.uint16) if half else none16
-    Rh = np.empty((num_cells, num_clusters), np.uint16) if half else none16
-    out = np.empty((num_cells, num_PCs), np.float32)
+    shape = num_cells, num_PCs
+    P, Z = (none32, none32) if half else \
+        (np.empty(shape, np.float32), np.empty(shape, np.float32))
+    Ph, Zh = (np.empty(shape, np.uint16), np.empty(shape, np.uint16)) \
+        if half else (none16, none16)
+    if out is None:
+        out = np.empty(shape, np.float32)
     if _fast.prepare(PCs, codes, num_batches, block_size, seed % 2**64, order,
-                     lab, P, Z, Zh, half, num_threads):
+                     lab, P, Ph, Z, Zh, half, num_threads):
         raise ValueError('PCs contains NaN/infinite values or an all-zero row')
+    # the first, penalty-free assignment pass only has to estimate the cluster
+    # sizes and centroids: on as many blocks as hold this many cells per cluster
+    first_blocks = int(np.ceil(_FIRST_PASS_CELLS_PER_CLUSTER * num_clusters /
+                               block_size))
 
     # k-means on every `step`-th cell of the block order: a random sample
     # with every batch in proportion (the blocks are sorted by batch)
@@ -225,14 +262,14 @@ def eharmonize(PCs: np.ndarray,
         if kmeans_iterations & 1:
             Y = Y_new
         Y = np.ascontiguousarray(Y)
-        timings = np.zeros(8)
+        timings = np.zeros(5)
         iterations, converged = _fast.run(
-            P, Z, R, Zh, Rh, half, order, lab, Y, out, num_batches, block_size,
-            max_iterations, max_clustering_iterations, tolerance, theta, tau,
-            alpha, sigma, num_threads, bool(verbose), timings)
+            PCs, P, Ph, Z, Zh, half, order, lab, Y, out, num_batches,
+            block_size, max_iterations, max_clustering_iterations, tolerance,
+            theta, tau, alpha, sigma, first_blocks, num_threads, bool(verbose),
+            timings)
     if return_info:
-        names = ('setup', 'penalty', 'clustering', 'fold', 'objective',
-                 'correction_sums', 'ridge', 'correction_apply')
+        names = 'setup', 'penalty', 'clustering', 'objective', 'ridge'
         return out, dict(iterations=iterations, converged=converged,
                          kmeans_iterations=int(kmeans_iterations),
                          precision='half' if half else 'float32',
