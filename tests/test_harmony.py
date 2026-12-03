@@ -218,3 +218,25 @@ def test_negative_seed_and_kmeans_barbar_duplicates():
     with pytest.raises(ValueError):       # fewer distinct cells than clusters
         harmonize(np.repeat(PCs[:5], 60, axis=0), np.arange(300) % 2, kmeans_barbar=True,
                   num_clusters=10, num_threads=4)
+
+
+def test_fast_half_precision():
+    from brisc_harmony import harmonize_fast
+    from brisc_harmony.fast import half_supported
+    PCs, batch, celltype = make_data(seed=5)
+    with pytest.raises(ValueError):
+        harmonize_fast(PCs, batch, precision='double')
+    if not half_supported():
+        with pytest.raises(ValueError):
+            harmonize_fast(PCs, batch, precision='half')
+        return
+    for kw in (dict(), dict(kmeans_sample=0), dict(block_proportion=0.013), dict(num_threads=1),
+               dict(tau=5), dict(sigma=0.005, num_clusters=3)):
+        kw = {'num_threads': 4, **kw}
+        ref = harmonize_fast(PCs, batch, **kw)
+        Z, info = harmonize_fast(PCs, batch, precision='half', return_info=True, **kw)
+        assert info['precision'] == 'half' and np.isfinite(Z).all()
+        assert np.linalg.norm(Z - ref) / np.linalg.norm(ref) < 5e-3, kw
+    assert harmonize_fast(PCs, batch, precision='auto', return_info=True,
+                          num_threads=4)[1]['precision'] == 'half'
+    assert knn_purity(Z, celltype) > 0.9

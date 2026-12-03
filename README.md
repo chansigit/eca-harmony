@@ -95,6 +95,31 @@ results are repeatable for a given seed and thread count (not across thread
 counts, unlike `harmonize()`). Per cell and pass, one thread now spends its
 time almost entirely in the two matrix products and the `exp()`.
 
+`precision='half'` (the default `'auto'` picks it where the CPU has F16C, i.e.
+any x86-64 with AVX2) stores the normalised PCs and the soft assignments as
+float16 and converts them a chunk at a time, in cache; the arithmetic, the
+input and the output stay float32. Same speed as `'float32'` (within 3% on the
+five datasets, 4.73 s against 4.78 s at 10M cells), 300 bytes per cell less
+memory at 50 PCs and 100 clusters, and a result that differs by ~1e-4
+relative.
+
+One process per run on the real datasets, input excluded from the memory
+figures (peak resident memory for the CPU runs; for the GPU runs, peak device
+memory with CuPy arrays in and out):
+
+| dataset | cells | `harmonize` | `harmonize_fast`, half | GPU, half | rapids-singlecell 0.18.1 |
+|---|---|---|---|---|---|
+| dkd | 39k | 173 ms, 47 MiB | 43 ms, 55 MiB | 5.9 ms, 72 MiB | 94 ms, 68 MiB |
+| gtex_v9 | 208k | 554 ms, 184 MiB | 192 ms, 176 MiB | 19.6 ms, 286 MiB | 263 ms, 298 MiB |
+| hypomap | 384k | 560 ms, 311 MiB | 214 ms, 298 MiB | 20.5 ms, 516 MiB | 412 ms, 684 MiB |
+| immune_cell_atlas | 325k | 513 ms, 269 MiB | 217 ms, 255 MiB | 22.0 ms, 438 MiB | 352 ms, 460 MiB |
+| mouse_pancreas_atlas | 291k | 503 ms, 245 MiB | 168 ms, 241 MiB | 19.8 ms, 400 MiB | 342 ms, 388 MiB |
+
+Times are the best of the calls after the first; the first call of a process
+takes about 0.24 s more on the GPU (CUDA start-up; 0.3-0.7 s for
+rapids-singlecell). At this size the GPU version uses its faster mode with
+600 bytes per cell of scratch.
+
 Integer batch labels are now turned into codes by counting instead of sorting
 (both functions): 10M labels took 2.5 s of `np.unique`, now 0.06 s.
 

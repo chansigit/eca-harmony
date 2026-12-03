@@ -113,6 +113,7 @@ def harmonize_fast(PCs: np.ndarray,
                    kmeans_tolerance: float = 1e-2,
                    kmeans_sample: int | None = None,
                    seed: int = 0,
+                   precision: str = 'auto',
                    verbose: bool = False,
                    return_info: bool = False,
                    num_threads: int | None = -1):
@@ -129,6 +130,14 @@ def harmonize_fast(PCs: np.ndarray,
     different seed does. Needs one more (num_cells x num_PCs) float32 array
     of memory than `harmonize()`. Results are repeatable for a given seed
     and `num_threads`.
+
+    precision: 'float32', 'half' or 'auto'. With 'half' the two working
+    arrays (normalised PCs, cells x clusters soft assignments) are stored as
+    float16 and converted a chunk at a time; the arithmetic, the input and
+    the output stay float32. Saves 2 * (num_PCs + num_clusters) bytes per cell
+    (a quarter of the total at 50 PCs and 100 clusters); the result differs
+    from float32's by ~1e-3 relative, far less than between two seeds. Needs a
+    CPU with F16C (any x86-64 with AVX2); 'auto' = 'half' where available.
 
     num_threads: -1 or None = one thread per physical core below two million
     cells, all logical CPUs above.
@@ -186,23 +195,33 @@ def harmonize_fast(PCs: np.ndarray,
         kmeans_sample = 500 * num_clusters
     kmeans_sample = _check_int(kmeans_sample, 'kmeans_sample', 0)
 
+    if precision not in ('float32', 'half', 'auto'):
+        raise ValueError("precision must be 'float32', 'half' or 'auto'")
+    if precision == 'half' and not _fast.half_supported():
+        raise ValueError("precision='half' needs a build with F16C")
+    half = precision != 'float32' and _fast.half_supported()
+
     order = np.empty(num_cells, np.int32)
     lab = np.empty(num_cells, np.int32)
     P = np.empty((num_cells, num_PCs), np.float32)
-    Z = np.empty((num_cells, num_PCs), np.float32)
-    R = np.empty((num_cells, num_clusters), np.float32)
+    none32, none16 = np.empty((1, 1), np.float32), np.empty((1, 1), np.uint16)
+    Z = none32 if half else np.empty((num_cells, num_PCs), np.float32)
+    R = none32 if half else np.empty((num_cells, num_clusters), np.float32)
+    Zh = np.empty((num_cells, num_PCs), np.uint16) if half else none16
+    Rh = np.empty((num_cells, num_clusters), np.uint16) if half else none16
     out = np.empty((num_cells, num_PCs), np.float32)
     if _fast.prepare(PCs, codes, num_batches, block_size, seed % 2**64, order,
-                     lab, P, Z, num_threads):
+                     lab, P, Z, Zh, half, num_threads):
         raise ValueError('PCs contains NaN/infinite values or an all-zero row')
 
     # k-means on every `step`-th cell of the block order: a random sample
     # with every batch in proportion (the blocks are sorted by batch)
+    Zf = Zh.view(np.float16) if half else Z
     if kmeans_sample == 0 or kmeans_sample >= num_cells:
-        sample = Z
+        sample = Zf.astype(np.float32) if half else Zf  # (a float32 copy of all of Z)
     else:
         step = num_cells // max(kmeans_sample, num_clusters + 1)
-        sample = np.ascontiguousarray(Z[::max(step, 1)])
+        sample = np.ascontiguousarray(Zf[::max(step, 1)], dtype=np.float32)
     num_sampled = len(sample)
     Y = np.empty((num_clusters, num_PCs), dtype=np.float32)
     Y_new = np.empty((num_clusters, num_PCs), dtype=np.float32)
@@ -223,7 +242,7 @@ def harmonize_fast(PCs: np.ndarray,
         Y = np.ascontiguousarray(Y)
         timings = np.zeros(8)
         iterations, converged = _fast.run(
-            P, Z, R, order, lab, Y, out, num_batches, block_size,
+            P, Z, R, Zh, Rh, half, order, lab, Y, out, num_batches, block_size,
             max_iterations, max_clustering_iterations, tolerance, theta, tau,
             alpha, sigma, num_threads, bool(verbose), timings)
     if return_info:
@@ -231,6 +250,7 @@ def harmonize_fast(PCs: np.ndarray,
                  'correction_sums', 'ridge', 'correction_apply')
         return out, dict(iterations=iterations, converged=converged,
                          kmeans_iterations=int(kmeans_iterations),
+                         precision='half' if half else 'float32',
                          seconds=dict(zip(names, timings.tolist())))
     return out
 
