@@ -316,8 +316,8 @@ def test_gpu_tiles_with_many_uneven_batches():
         assert np.isfinite(Z).all()
         assert knn_purity(Z, celltype) > 0.9
         cpu = eharmonize(PCs, batch, num_threads=4, precision=precision)
-        # (different random numbers: as close as two seeds are)
-        assert rel(Z, cpu) < 2.5 * rel(eharmonize(PCs, batch, num_threads=4, seed=1, precision=precision), cpu)
+        # (well-separated data: both versions arrive at the same embedding)
+        assert rel(Z, cpu) < 1e-2
         # the tiles in several chunks: the same result
         assert rel(harmonize_gpu(PCs, batch, precision=precision, correction_chunk=300), Z) < 2e-3
 

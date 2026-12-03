@@ -429,3 +429,34 @@ def test_input_layouts_and_types():
     big = PCs.astype(np.float64); big[3] *= 1e30      # finite as float64, not as float32
     with pytest.raises(ValueError):
         eharmonize(big, batch)
+
+
+def test_emeans_and_lloyd_initialisation():
+    # e-means (the default initialisation) against Lloyd's algorithm on the
+    # same sample: a loss at least as low as Lloyd's stopped at its tolerance
+    import eca_harmony.fast as fast
+    from eca_harmony import eharmonize
+    rng = np.random.default_rng(3)
+    centers = rng.normal(size=(40, 20))
+    X = centers[rng.integers(0, 40, 20000)] + 0.7 * rng.normal(size=(20000, 20))
+    X = np.ascontiguousarray(X / np.linalg.norm(X, axis=1, keepdims=True), dtype=np.float32)
+
+    def loss(Y):
+        return float(((X ** 2).sum(1)[:, None] - 2 * X @ Y.T + (Y ** 2).sum(1)[None]).min(1).sum())
+    for K in (40, 7, 130):
+        lloyd, em, em2 = (np.empty((K, 20), np.float32) for _ in range(3))
+        assert 1 <= fast.kmeans(X, lloyd, 25, 1e-2, 5, 4) <= 25
+        batch = fast.emeans(X, em, 2, 5, 4)
+        assert batch & (batch - 1) == 0 and 1 <= batch <= len(X) // 2
+        fast.emeans(X, em2, 2, 5, 4)
+        assert np.array_equal(em, em2) and np.isfinite(em).all()
+        assert loss(em) < 1.02 * loss(lloyd)
+    for epochs in (0.5, 1, 3.5):          # part passes, more passes; tiny inputs
+        fast.emeans(X[:300], em[:5], epochs, 1, 3)
+        assert np.isfinite(em[:5]).all()
+    PCs, batch, celltype = make_data()
+    for epochs in (0, 2, 4):              # 0: Lloyd's algorithm
+        Z = eharmonize(PCs, batch, kmeans_epochs=epochs, num_threads=3)
+        assert knn_purity(Z, celltype) > 0.95 and knn_purity(Z, batch) < 0.85
+    with pytest.raises(ValueError):
+        eharmonize(PCs, batch, kmeans_epochs=-1)

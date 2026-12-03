@@ -97,6 +97,7 @@ def eharmonize(PCs: np.ndarray,
                num_kmeans_iterations: int = 25,
                kmeans_tolerance: float = 1e-2,
                kmeans_sample: int | None = None,
+               kmeans_epochs: float = 2,
                seed: int = 0,
                precision: str = 'auto',
                out: np.ndarray | None = None,
@@ -110,8 +111,9 @@ def eharmonize(PCs: np.ndarray,
     every pass reads memory sequentially, and the cells x clusters soft
     assignments are never stored. Arguments and defaults match
     `eca_harmony.gpu.eharmonize_gpu` (2 clustering passes per Harmony
-    iteration, 10% blocks, centroids updated after every block, k-means
-    initialisation on a sample of 500 cells per cluster).
+    iteration, 10% blocks, centroids updated after every block,
+    initialisation on a sample of 500 cells per cluster), except for the
+    algorithm of that initialisation (see `kmeans_epochs`).
 
     The embedding differs from brisc's own code's
     (`eca_harmony._brisc.harmonize`) by about as much as a different seed
@@ -126,6 +128,15 @@ def eharmonize(PCs: np.ndarray,
 
     max_clustering_iterations: at least 2 (the correction is fitted on one
     pass and applied in the next).
+
+    kmeans_epochs: the initial centroids come from e-means (Bessa et al.
+    2026, arXiv:2611.09501: mini-batch k-means with moving-average centroids)
+    run for this many passes over the k-means sample; 2 passes reach the loss
+    of Lloyd's algorithm run for 25 iterations. 0 = Lloyd's algorithm
+    instead, for at most `num_kmeans_iterations` iterations or until its loss
+    falls by less than `kmeans_tolerance`, relatively (the GPU version's
+    initialisation). `kmeans_sample`: cells it runs on (default 500 per
+    cluster; 0 = all).
 
     precision: 'float32', 'half' or 'auto'. With 'half' the two working
     arrays (a copy of the PCs and the normalised PCs, both in block order) are
@@ -177,6 +188,8 @@ def eharmonize(PCs: np.ndarray,
     tolerance = _check_float(tolerance, 'tolerance', lower=0, lower_open=True)
     kmeans_tolerance = _check_float(kmeans_tolerance, 'kmeans_tolerance',
                                     lower=0, lower_open=True)
+    kmeans_epochs = _check_float(kmeans_epochs, 'kmeans_epochs', lower=0,
+                                 lower_open=False, upper=1000)
     theta = _check_float(theta, 'theta', lower=0, lower_open=False)
     tau = _check_float(tau, 'tau', lower=0, lower_open=False)
     alpha = _check_float(alpha, 'alpha', lower=0, lower_open=True, upper=1,
@@ -252,9 +265,15 @@ def eharmonize(PCs: np.ndarray,
     Y = np.empty((num_clusters, num_PCs), dtype=np.float32)
     # (the BLAS, where it is used, is called from the kernel's own threads)
     with threadpool_limits(1, user_api=None if num_threads == 1 else 'blas'):
-        kmeans_iterations = _fast.kmeans(
-            sample, Y, num_kmeans_iterations, kmeans_tolerance, seed % 2**64,
-            min(num_threads, len(sample)))
+        if kmeans_epochs > 0:
+            # e-means: moving-average centroids updated batch by batch
+            _fast.emeans(sample, Y, kmeans_epochs, seed % 2**64,
+                         min(num_threads, len(sample)))
+            kmeans_iterations = kmeans_epochs
+        else:
+            kmeans_iterations = _fast.kmeans(
+                sample, Y, num_kmeans_iterations, kmeans_tolerance, seed % 2**64,
+                min(num_threads, len(sample)))
         timings = np.zeros(5)
         iterations, converged = _fast.run(
             PCs, P, Ph, Z, Zh, half, order, lab, Y, out, num_batches,

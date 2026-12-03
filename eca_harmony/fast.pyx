@@ -30,7 +30,8 @@ from cython.parallel cimport parallel, prange, threadid
 from libc.stddef cimport ptrdiff_t
 from libc.stdlib cimport malloc, free
 from libc.string cimport memcmp, memcpy, memset
-from libcpp.cmath cimport exp, log, sqrt, abs
+from libcpp.cmath cimport exp, log, sqrt, abs, cos
+from libc.math cimport nextafterf
 from libcpp.unordered_map cimport unordered_map
 from libcpp.vector cimport vector
 from cpython.ref cimport PyObject
@@ -103,6 +104,16 @@ cdef extern from * nogil:
         }
         return tot;
     }
+    // e-means: a += x, and the step of a moving-average centroid towards its
+    // batch mean, c += w (s / n - c), with the batch sum s also added to p
+    static inline void add_row(float* __restrict__ a, const float* __restrict__ x, int d) {
+        for (int j = 0; j < d; j++) a[j] += x[j];
+    }
+    static inline void ema_step(float* __restrict__ c, const float* __restrict__ s, double* __restrict__ p,
+                                float inv_n, float w, int d) {
+        for (int j = 0; j < d; j++) c[j] += w * (s[j] * inv_n - c[j]);
+        if (p) for (int j = 0; j < d; j++) p[j] += s[j];
+    }
     // The caller's PCs are read where they are: `base` points at their first
     // element, rows are `step` bytes apart and contiguous, of float or double.
     // fetch_row: row k as d floats; prefetch_row: bring it into the cache
@@ -126,6 +137,8 @@ cdef extern from * nogil:
     void stream_copy(float* dst, const float* src, size_t n)
     void penalty_row(float* L, const float* O, const float* Oq, const float* cs, float prb, float theta, int K)
     float diversity_row(const float* O, const float* cs, float prb, int K)
+    void add_row(float* a, const float* x, int d)
+    void ema_step(float* c, const float* s, double* p, float inv_n, float w, int d)
     void fetch_row(const char* base, ptrdiff_t step, int dbl, long k, int d, float* dst)
     void prefetch_row(const char* base, ptrdiff_t step, int dbl, long k, int d)
     void half_to_float(float* dst, const unsigned short* src, size_t n)
@@ -544,6 +557,194 @@ def kmeans(const float[:, ::1] X, float[:, ::1] Y, const int max_iter, const flo
                 break
             old = tot
     return min(it, max_iter)
+
+
+def emeans(const float[:, ::1] X, float[:, ::1] Y, const double num_epochs,
+           const unsigned long long seed, const int num_threads):
+    """
+    e-means (Bessa et al. 2026, arXiv:2611.09501, Algorithm 1) on the rows of
+    `X`: mini-batch k-means in which every centroid is an exponential moving
+    average of the cells assigned to it. The rows of `Y` (clusters x PCs)
+    start as distinct random rows of `X`; then, for `num_epochs` passes over
+    the rows in a fresh random order, each batch is assigned to its nearest
+    centroids and those move towards their batch means,
+
+        N_j <- (1 - a) N_j + a n_j,    c_j <- c_j + (a n_j / N_j) (mean_j - c_j),
+
+    with the step a annealed by a cosine from a0 to a0 / 10. The batch size and
+    a0 come from the paper's fitted scaling laws (the constants are those of
+    the reference implementation, faiss/contrib/e_means). Every five updates,
+    centroids whose mass N_j is below a tenth of the mean are moved onto busy
+    ones, drawn in proportion to their mass, splitting those in two. At the
+    end each centroid is the plain mean of the cells the last pass assigned to
+    it. Returns the batch size.
+
+    A batch is assigned in parallel, with the product of the main loop
+    (`mm_dot`); the result is repeatable for a given seed and number of
+    threads. The paper reaches the loss of Lloyd's algorithm at convergence in
+    a few passes.
+    """
+    cdef int M = X.shape[0], d = X.shape[1], K = Y.shape[0], T = num_threads
+    cdef int kl = kernel_level()
+    cdef int Kp = gk_pad(kl, K) if kl else K
+    cdef int CH = 256, i, j, k, t, ch, n, a, q, e, nch, begin, rows, bsz, nsplit, half = 1
+    cdef int whole = <int> num_epochs, nepoch, total_steps = 0, step = 0, last
+    cdef float m, v, one = 1
+    cdef double alpha, mass, w, total, thr, u, best_key
+    cdef float* rb
+    cdef float* r
+    cdef unsigned long long state = seed * <unsigned long long> 0x9E3779B97F4A7C15 + 0x1234567, key
+    cdef bint dup
+    # ---- the recipe: batch size and initial step from the scaling laws
+    import math
+    law = (0.035134, 0.134749, 0.876473, 0.813344) if d > 16 else (0.00439175, 0.134749, 0.876473, 0.813344)
+    raw = law[0] * math.pow(K, law[1]) * math.pow(M, law[2]) * math.pow(num_epochs, law[3])
+    def pow2(value):
+        if value <= 1:
+            return 1
+        low = 2 ** int(math.floor(math.log2(value)))
+        return low if value / low < 2 * low / value else 2 * low
+    cdef int B = max(1, min(min(pow2(raw), pow2(M / 2) if d > 16 else M // 2), M))
+    cdef double alpha0 = min(max(0.8244 * math.pow(K, -0.4617) * math.pow(B, 0.9003) * math.pow(M, -0.4498) *
+                                 math.pow(num_epochs, -0.1057), 1e-4), 1.0)
+    # whole passes, then a last, partial one if num_epochs has a fraction
+    epoch_rows = [M] * whole
+    if num_epochs > whole:
+        epoch_rows.insert(max(whole - 1, 0), int(round((num_epochs - whole) * M)))
+    cdef int[::1] erows = np.array([r_ for r_ in epoch_rows if r_ > 0] or [M], np.int32)
+    nepoch = erows.shape[0]
+    for e in range(nepoch):
+        total_steps += (erows[e] + B - 1) // B
+
+    cdef float[:, ::1] Yt = _aligned((d, Kp), zero=True)
+    cdef float[::1] cn = np.zeros(K, np.float32)                    # half the squared norms
+    cdef double[::1] usage = np.full(K, 2.0 ** -16)                 # the masses N_j
+    cdef float[:, ::1] Rbuf = _aligned((T, CH * Kp), zero=True)
+    cdef float[:, ::1] Xb = np.empty((B, d), np.float32)            # the batch's rows,
+    cdef int[::1] label = np.zeros(B, np.int32)                     # ... their nearest centroids,
+    cdef float[:, ::1] bsum = np.zeros((K, d), np.float32)          # ... and per centroid their sum
+    cdef double[:, ::1] psum = np.zeros((K, d), np.float64)         # the last pass's sums, counts
+    cdef double[::1] pcnt = np.zeros(K, np.float64)
+    cdef double[::1] bcnt = np.zeros(K, np.float64)
+    cdef double[::1] keys = np.zeros(K, np.float64)
+    cdef int[::1] pick = np.zeros(K, np.int32)
+    cdef int[::1] unused = np.zeros(K, np.int32)
+    with nogil:
+        while ((<unsigned long long> 1) << (2 * half)) < <unsigned long long> M:
+            half += 1
+        for k in range(K):   # K distinct random rows
+            while True:
+                state += <unsigned long long> 0x9E3779B97F4A7C15
+                pick[k] = <int> (((mix(state) >> 32) * <unsigned long long> M) >> 32)
+                dup = False
+                for q in range(k):
+                    if pick[q] == pick[k]:
+                        dup = True
+                if not dup:
+                    break
+            for j in range(d):
+                Y[k, j] = X[pick[k], j]
+        for e in range(nepoch):
+            last = e == nepoch - 1
+            rows = erows[e]
+            state += <unsigned long long> 0x9E3779B97F4A7C15
+            key = mix(state)                 # this pass's order of the rows
+            begin = 0
+            while begin < rows:
+                bsz = min(B, rows - begin)
+                nch = (bsz + CH - 1) / CH
+                for k in range(K):
+                    v = 0
+                    for j in range(d):
+                        v = v + Y[k, j] * Y[k, j]
+                        Yt[j, k] = Y[k, j]
+                    cn[k] = <float> 0.5 * v
+                # ---- the batch: fetch its rows and find their nearest centroids
+                # (in parallel; a batch is a few chunks)
+                for ch in prange(nch, schedule='static', num_threads=T):
+                    n = min(bsz, (ch + 1) * CH) - ch * CH
+                    for i in range(n):
+                        memcpy(&Xb[ch * CH + i, 0],
+                               &X[<int> permute(begin + ch * CH + i, M, half, key), 0],
+                               <size_t> d * sizeof(float))
+                    rb = &Rbuf[threadid(), 0]
+                    mm_dot(kl, &Xb[ch * CH, 0], n, d, K, Kp, one, &Y[0, 0], &Yt[0, 0], rb)
+                    for i in range(n):
+                        # the largest x.c - |c|^2 / 2
+                        r = rb + <size_t> i * Kp
+                        m = r[0] - cn[0]
+                        a = 0
+                        for j in range(1, K):
+                            v = r[j] - cn[j]
+                            if v > m:
+                                m = v
+                                a = j
+                        label[ch * CH + i] = a
+                # ---- its sums and counts per centroid
+                memset(&bsum[0, 0], 0, <size_t> K * d * sizeof(float))
+                for k in range(K):
+                    bcnt[k] = 0
+                for i in range(bsz):
+                    a = label[i]
+                    bcnt[a] += 1
+                    add_row(&bsum[a, 0], &Xb[i, 0], d)
+                # ---- the moving averages take a step towards the batch means
+                alpha = alpha0 * (0.1 + 0.9 * 0.5 * (1.0 + cos(3.14159265358979323846 *
+                                                              min(step, total_steps) / max(1, total_steps))))
+                for k in range(K):
+                    usage[k] *= 1.0 - alpha
+                    if bcnt[k] > 0:
+                        mass = usage[k] + alpha * bcnt[k]
+                        w = alpha * bcnt[k] / mass
+                        ema_step(&Y[k, 0], &bsum[k, 0], &psum[k, 0] if last else NULL,
+                                 <float> (1.0 / bcnt[k]), <float> w, d)
+                        usage[k] = mass
+                        if last:
+                            pcnt[k] += bcnt[k]
+                step += 1
+                begin += bsz
+                if step % 5 == 0:
+                    # ---- revival: centroids with little mass split busy ones
+                    total = 0
+                    for k in range(K):
+                        total += usage[k]
+                    thr = 0.1 * total / K
+                    nsplit = 0
+                    for k in range(K):
+                        if usage[k] < thr:
+                            unused[nsplit] = k
+                            nsplit += 1
+                            keys[k] = -1e300
+                        else:
+                            # (drawn without replacement in proportion to the mass)
+                            state += <unsigned long long> 0x9E3779B97F4A7C15
+                            u = ((mix(state) >> 11) + 0.5) / 9007199254740992.0
+                            keys[k] = log(usage[k]) - log(-log(u))
+                    nsplit = min(nsplit, K - nsplit)
+                    for i in range(nsplit):
+                        q = -1
+                        best_key = -1e299
+                        for k in range(K):
+                            if keys[k] > best_key:
+                                best_key = keys[k]
+                                q = k
+                        if q < 0:
+                            break
+                        keys[q] = -1e300
+                        k = unused[i]
+                        # the two copies share the donor's place (told apart in
+                        # one coordinate) and its mass
+                        for j in range(d):
+                            Y[k, j] = Y[q, j]
+                        Y[k, 0] = nextafterf(Y[q, 0], <float> 3e38)
+                        usage[q] *= 0.5
+                        usage[k] = usage[q]
+        # ---- every centroid: the mean of the cells the last pass gave it
+        for k in range(K):
+            if pcnt[k] > 0:
+                for j in range(d):
+                    Y[k, j] = <float> (psum[k, j] / pcnt[k])
+    return B
 
 
 def run(PCs, const float[:, ::1] P, const unsigned short[:, ::1] Ph,
