@@ -302,3 +302,28 @@ def test_gpu_small_sigma_does_not_underflow():
     for precision in ['float32'] + (['half'] if half_precision_supported() else []):
         Z = harmonize_gpu(PCs, batch, sigma=0.005, num_clusters=3, precision=precision)
         assert np.isfinite(Z).all()
+
+
+def test_gpu_tiles_with_many_uneven_batches():
+    # 60 batches of very different sizes, some of a handful of cells: most
+    # tiles of the block order are part padding, and the tile size shrinks.
+    # The per-batch products must still give the CPU version's correction.
+    from eca_harmony import eharmonize
+    from test_harmony import _many_batches
+    PCs, batch, celltype = _many_batches()
+    for precision in ('float32', 'auto'):
+        Z = harmonize_gpu(PCs, batch, precision=precision)
+        assert np.isfinite(Z).all()
+        assert knn_purity(Z, celltype) > 0.9
+        cpu = eharmonize(PCs, batch, num_threads=4, precision=precision)
+        # (different random numbers: as close as two seeds are)
+        assert rel(Z, cpu) < 2.5 * rel(eharmonize(PCs, batch, num_threads=4, seed=1, precision=precision), cpu)
+        # the tiles in several chunks: the same result
+        assert rel(harmonize_gpu(PCs, batch, precision=precision, correction_chunk=300), Z) < 2e-3
+
+
+def test_gpu_needs_two_clustering_passes():
+    PCs, batch, _ = make_data()
+    with pytest.raises(ValueError):
+        harmonize_gpu(PCs, batch, max_clustering_iterations=1)
+    assert np.isfinite(harmonize_gpu(PCs, batch, max_clustering_iterations=3)).all()

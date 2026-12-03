@@ -290,20 +290,20 @@ def eharmonize_gpu(PCs, batch_labels, *, num_clusters=None, max_iterations=10,
              batch b uses `theta * (1 - exp(-(N_b / (num_clusters * tau))**2))`,
              as in `eca_harmony.eharmonize`.
         num_threads: CPU threads used for host<->GPU staging copies.
-        precision: how the two big working arrays (the normalised PCs and the
-                   cells x clusters soft assignments) are stored on the GPU.
-                   'half': float16, 'float32', or 'auto' (the default): float16
-                   where the GPU supports it (see `half_precision_supported`),
-                   else float32. Half precision takes about half the GPU
-                   memory and is faster; the result differs from float32's by
-                   ~1e-3 relative, far less than between two seeds. The input,
-                   the corrections and the output are float32 either way.
-        correction_chunk: number of cells the correction step works on at a
-                          time. Default: all cells when the GPU has room for
-                          the scratch space (num_clusters + num_PCs floats per
-                          cell), otherwise 2**21. Smaller values need less GPU
-                          memory and are 10-15% slower on millions of cells;
-                          the result is the same.
+        precision: how the working arrays (the normalised PCs, and the soft
+                   assignments of the block of cells being updated) are
+                   stored on the GPU. 'half': float16, 'float32', or 'auto'
+                   (the default): float16 where the GPU supports it (see
+                   `half_precision_supported`), else float32. Half precision
+                   takes about half the GPU memory and is faster; the result
+                   differs from float32's by ~1e-3 relative, far less than
+                   between two seeds. The input, the corrections and the
+                   output are float32 either way.
+        correction_chunk: number of cells the per-batch products of the
+                          correction work on at a time (default 2**18). The
+                          scratch space is about 6 * (num_clusters + num_PCs)
+                          bytes per cell of a chunk; the result does not
+                          depend on it.
         kmeans_sample: number of (randomly chosen) cells the k-means
                        initialisation runs on; default 500 per cluster.
                        0 = all cells.
@@ -344,6 +344,10 @@ def eharmonize_gpu(PCs, batch_labels, *, num_clusters=None, max_iterations=10,
             0 < alpha < 1 and sigma > 0 and max_iterations >= 1 and
             max_clustering_iterations >= 1 and num_kmeans_iterations >= 1):
         raise ValueError('invalid parameter value')
+    if max_clustering_iterations < 2:
+        raise ValueError('max_clustering_iterations must be at least 2: the '
+                         'correction is fitted on one pass and applied in '
+                         'the next')
     use_half = _use_half(precision, device)
     timings = np.zeros(4, dtype=np.float64)
     info = np.zeros(4, dtype=np.int32)
@@ -363,6 +367,8 @@ def eharmonize_gpu(PCs, batch_labels, *, num_clusters=None, max_iterations=10,
             int(use_half))
     if rc == -3:
         raise ValueError('PCs contains NaN/infinite values or an all-zero row')
+    if rc == -5:
+        raise ValueError('too many cells for this implementation')
     if rc:
         raise RuntimeError(f'harmony_gpu failed (code {rc}; positive = line '
                            f'of the failing CUDA call in harmony_gpu.cu)')

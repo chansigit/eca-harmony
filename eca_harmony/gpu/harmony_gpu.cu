@@ -8,12 +8,20 @@
 //
 // Layout on the device
 //   "block order": a random permutation of the cells, cut into blocks; inside
-//       each block the cells are sorted by batch. Clustering works on
-//       contiguous slices in this order (Z, R, lab).
-//   "batch order": all cells sorted by batch. The correction works on
-//       contiguous per-batch slices in this order, a chunk of cells at a time
-//       (the chunk's rows of R and of the PCs are gathered into Rc and Pc).
-// Device memory per cell: Z (d floats) + R (K floats) + 9 ints/floats, plus
+//       each block the cells are sorted by batch, and every batch starts on a
+//       multiple of t rows ("tiles" of t rows; a batch's last tile is filled up
+//       with padding rows: all zeros, batch code and cell index -1). Z (the
+//       normalised PCs), lab and the per-cell scratch are stored in this
+//       order. Because each tile holds cells of one batch, the per-batch
+//       products of the correction (R_b^T P_b, P_b - R_b W_b) are one batched
+//       cuBLAS call for all the batches of a block.
+//   The PCs themselves stay in the caller's order (the caller's device array
+//       or the upload buffer); a chunk of tiles of them is gathered at a time.
+//   The soft assignments R (cells x clusters) exist for one block at a time.
+//       The ridge correction is fitted on the sums of the pass before the
+//       last and applied, block by block, in the last pass of an iteration.
+// Device memory per cell: Z (d floats or halfs) + 5 ints/floats + R for one
+// block (K / 10 with 10% blocks), all times about 1.05 for the padding, plus
 // d floats for the uploaded PCs when the input is host memory.
 // Matrices are row-major; cuBLAS (column-major) sees their transposes.
 
@@ -58,21 +66,29 @@ __global__ void k_tohalf(const float* x, __half* y, int n) {
 }
 
 // One warp per row: dst[didx[i]] = src[sidx[i]] (optionally L2-normalised).
+// An index of -1 marks a padding row (see "Layout").
 template <class S, class D>
 __global__ void k_rows(const S* src, const int* sidx, D* dst, const int* didx,
                        int n, int w, int normalize, int* bad) {
     long long t = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     int i = (int)(t >> 5), lane = (int)(t & 31);
     if (i >= n) return;
-    const S* s = src + (size_t)(sidx ? sidx[i] : i) * w;
+    if (didx && didx[i] < 0) return;           // a padding row: nowhere to go
     D* o = dst + (size_t)(didx ? didx[i] : i) * w;
+    if (sidx && sidx[i] < 0) {                 // ... or nothing to fetch: zeros
+        for (int j = lane; j < w; j += 32) put(&o[j], 0.f);
+        return;
+    }
+    const S* s = src + (size_t)(sidx ? sidx[i] : i) * w;
     float inv = 1.f;
     if (normalize) {
         float q = 0;
         for (int j = lane; j < w; j += 32) { float v = tof(s[j]); q += v * v; }
         WSUM(q)
-        if (lane == 0 && !(q > 0.f && q < 3.0e38f)) *bad = 1;
-        inv = rsqrtf(q);
+        // normalize == 1: the input, where a zero or non-finite row is an error;
+        // 2: corrected rows, among them padding rows (zeros, which stay zeros)
+        if (normalize == 1 && lane == 0 && !(q > 0.f && q < 3.0e38f)) *bad = 1;
+        inv = q > 0.f ? rsqrtf(q) : 0.f;
     }
     for (int j = lane; j < w; j += 32) put(&o[j], tof(s[j]) * inv);
 }
@@ -82,8 +98,33 @@ __global__ void k_rows_to_half(const float* src, __half* dst, const int* didx, i
     long long t = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     int i = (int)(t >> 5), lane = (int)(t & 31);
     if (i >= n) return;
+    if (didx[i] < 0) return;
     const float* s = src + (size_t)i * w; __half* o = dst + (size_t)didx[i] * w;
     for (int j = lane; j < w; j += 32) o[j] = __float2half(s[j]);
+}
+
+// counts[block * B + batch]: how many cells of each batch each block holds.
+__global__ void k_count(const int* lab, int* counts, int n, int bs, int B) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) atomicAdd(&counts[(size_t)(i / bs) * B + lab[i]], 1);
+}
+
+// The block order with its padding, from the order without: row r is
+// src[tfirst[r / t] + r % t] if r % t < tn[r / t] (tile r / t holds tn cells,
+// the first of them at position tfirst), else -1. One thread per row.
+__global__ void k_padidx(const int* src, int* dst, const int* tfirst, const int* tn, int n, int t) {
+    int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= n) return;
+    int tile = r / t, off = r - tile * t;
+    dst[r] = off < tn[tile] ? src[tfirst[tile] + off] : -1;
+}
+
+// W[batch of tile] += the tile's sums R^T P (K x d each). One thread per entry.
+__global__ void k_tsum(const float* Tt, const int* tbatch, float* W, int ntiles, int Kd) {
+    long long g = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    int tile = (int)(g / Kd), x = (int)(g - (long long)tile * Kd);
+    if (tile >= ntiles) return;
+    atomicAdd(&W[(size_t)tbatch[tile] * Kd + x], Tt[(size_t)tile * Kd + x]);
 }
 
 // One warp per cell, 32 cells per CUDA block. On entry R holds the dot
@@ -94,7 +135,8 @@ __global__ void k_rows_to_half(const float* src, __half* dst, const int* didx, i
 // k-means and entropy terms of the objective. Also accumulates the column
 // sums of the new R per (block of cells, batch) into O: the 32 cells of a CUDA
 // block usually share one key (cells are sorted by batch inside a block of
-// cells), so they are summed in shared memory and flushed once.
+// cells), so they are summed in shared memory and flushed once. Padding rows
+// (lab -1) get zeros and count for nothing.
 template <class T>
 __global__ void k_softmax(T* R, const float* L, const int* lab, float* okm, float* oen,
                           float* O, int n, int K, int B, int bs, float c, int useL, int want) {
@@ -104,8 +146,12 @@ __global__ void k_softmax(T* R, const float* L, const int* lab, float* okm, floa
     long long t = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     int i = (int)(t >> 5), lane = (int)(t & 31);
     int i0 = (int)(((long long)blockIdx.x * blockDim.x) >> 5);
-    int key0 = i0 < n ? (i0 / bs) * B + lab[i0] : 0;
-    if (i < n) {
+    int key0 = i0 < n && lab[i0] >= 0 ? (i0 / bs) * B + lab[i0] : -1;
+    if (i < n && lab[i] < 0) {   // a padding row: all zeros
+        T* r = R + (size_t)i * K;
+        for (int j = lane; j < K; j += 32) put(&r[j], 0.f);
+        if (want && lane == 0) { okm[i] = 0.f; oen[i] = 0.f; }
+    } else if (i < n) {
         T* r = R + (size_t)i * K;
         const float* l = useL ? L + (size_t)lab[i] * K : nullptr;
         int key = (i / bs) * B + lab[i];
@@ -145,7 +191,7 @@ __global__ void k_softmax(T* R, const float* L, const int* lab, float* okm, floa
         }
     }
     __syncthreads();
-    if (i0 < n)
+    if (key0 >= 0)
         for (int j = threadIdx.x; j < K; j += blockDim.x) atomicAdd(&O[(size_t)key0 * K + j], sh[j]);
 }
 
@@ -205,6 +251,25 @@ __global__ void k_reset(float* O, const float* Oblk, float* Ysum, const float* Y
     for (int j = 0; j < d; j++) Y[(size_t)k * d + j] = Ysum[(size_t)k * d + j] * inv;
 }
 
+// After a first pass that visited only the first fb blocks: the others are taken
+// to look like those (every block is a random sample of the cells), in
+// proportion to their size.
+__global__ void k_extrap(float* Oblk, float* Yblk, int nblk, int fb, int N, int bs, int B, int K, int d) {
+    int k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k >= K) return;
+    const float done = (float)min(N, fb * bs);
+    for (int b = 0; b < B; b++) {
+        float a = 0;
+        for (int s = 0; s < fb; s++) a += Oblk[((size_t)s * B + b) * K + k];
+        for (int s = fb; s < nblk; s++) Oblk[((size_t)s * B + b) * K + k] = a * (min(bs, N - s * bs) / done);
+    }
+    for (int j = 0; j < d; j++) {
+        float a = 0;
+        for (int s = 0; s < fb; s++) a += Yblk[((size_t)s * K + k) * d + j];
+        for (int s = fb; s < nblk; s++) Yblk[((size_t)s * K + k) * d + j] = a * (min(bs, N - s * bs) / done);
+    }
+}
+
 // Diversity term: sum_bk theta[b] O log((O+E+1)/(E+1)).
 __global__ void k_div(const float* O, const float* Prb, const float* Th, double* out, int B, int K) {
     int k = blockIdx.x * blockDim.x + threadIdx.x;
@@ -253,10 +318,11 @@ __global__ void k_ridge(float* W, const float* O, const float* Prb, const float*
 
 // ---- k-means
 template <class T>
-__global__ void k_assign(const T* S, const float* cn, int* lab, float* best, int n, int K) {
+__global__ void k_assign(const T* S, const float* cn, int* lab, float* best, int n, int K, const int* batch) {
     long long t = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     int i = (int)(t >> 5), lane = (int)(t & 31);
     if (i >= n) return;
+    if (batch[i] < 0) { if (lane == 0) { lab[i] = -1; best[i] = 0.f; } return; }  // a padding row
     const T* s = S + (size_t)i * K;
     float m = -3.0e38f; int a = 0;
     for (int j = lane; j < K; j += 32) { float v = tof(s[j]) - cn[j]; if (v > m) { m = v; a = j; } }
@@ -272,6 +338,7 @@ __global__ void k_accum(const T* Z, const int* lab, float* Csum, float* cnt, int
     long long t = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= (long long)n * d) return;
     int i = (int)(t / d), j = (int)(t - (long long)i * d);
+    if (lab[i] < 0) return;
     atomicAdd(&Csum[(size_t)lab[i] * d + j], tof(Z[t]));
     if (j == 0) atomicAdd(&cnt[lab[i]], 1.f);
 }
@@ -321,14 +388,22 @@ struct Gpu {
     cusolverDnHandle_t sol = nullptr;
     cudaStream_t s_up = nullptr, s_cmp = nullptr;  // PCA: uploads / compute run concurrently
     std::vector<cudaEvent_t> ev;
-    size_t capNd = 0, capRaw = 0, capN = 0, capNK = 0, capPc = 0, capRc = 0;  // capNd, capNK in bytes
+    size_t capNd = 0, capRaw = 0, capN = 0, capRb = 0, capPc = 0, capTt = 0, capTiles = 0, capBT = 0,
+           capCT = 0;  // capNd, capRb in bytes
     int h16 = 0;        // Z and R stored as __half
     __half* Yh = 0;     // half copy of the centroids for the half gemm
-    int d = 0, K = 0, B = 0, nblk = 0, chunk = 0;
-    float *raw = 0, *Z = 0, *Pc = 0, *R = 0, *Rc = 0, *okm = 0, *oen = 0, *O = 0, *Onew = 0,
-          *Oblk = 0, *L = 0, *Prb = 0, *Nb = 0, *Th = 0, *Ysum = 0, *Ynew = 0, *Yblk = 0, *Y = 0, *W = 0,
-          *C = 0, *Csum = 0, *cnt = 0, *cn = 0;
-    int *ord_blk = 0, *lab = 0, *bsort = 0, *ord_bs = 0, *klab = 0, *kidx = 0, *bad = 0;
+    __half* Wh = 0;     // ... and of the correction coefficients
+    int d = 0, K = 0, B = 0, nblk = 0;
+    // Rb: the soft assignments of one block; Pc: a chunk of tiles of the PCs;
+    // Tt: that chunk's sums R^T P, a K x d matrix per tile
+    float *raw = 0, *Z = 0, *Pc = 0, *Rb = 0, *Tt = 0, *okm = 0, *oen = 0, *O = 0, *Onew = 0,
+          *Oblk = 0, *L = 0, *Prb = 0, *Nb = 0, *Th = 0, *Ysum = 0, *Ynew = 0, *Yblk = 0, *Yblk2 = 0, *Y = 0,
+          *W = 0, *C = 0, *Csum = 0, *cnt = 0, *cn = 0;
+    int *ord_blk = 0, *lab = 0, *klab = 0, *kidx = 0, *bad = 0, *counts = 0,
+        *tfirst = 0, *tn = 0, *tbatch = 0;   // the tiles of all blocks, block after block
+    // device arrays of pointers for the batched products: per tile, its batch's W
+    // (float, half); per tile of a block, its rows of Rb; per tile of a chunk, of Pc
+    void **pA = 0, **pAh = 0, **pB = 0, **pC = 0;
     double* acc = 0;
     void* pinned = 0; size_t pinned_bytes = 0;
 } G;
@@ -370,62 +445,68 @@ int use_device(int dev) {
     return 0;
 }
 
-// The correction step works on chunks of cells (in batch order): the chunk's
-// rows of R and of the PCs are gathered into two scratch buffers. With a single
-// chunk (all cells) they are gathered once per Harmony iteration; with several,
-// twice, which is slower (~10-15% of the run time at 10M cells) but needs
-// (K + d) floats per cell less device memory. Chunk size when memory is short:
-const int CHUNK_CELLS = 1 << 21;
+// Rows per chunk of tiles in the per-batch products, unless the caller asks
+// for another number; and the most the sums of a chunk may take.
+const long long CHUNK_ROWS = 1 << 18;
+const size_t TT_BYTES = (size_t)96 << 20;
+// cells per cluster that the first, penalty-free assignment pass looks at (as on the CPU)
+const int FIRST_PASS_CELLS = 300;
 
-// host_io: whether an (N x d) float array is staged through pinned memory (not
-// when both the input and the output live on the device). need_raw: whether the
-// PCs are uploaded (host input) and need a device buffer of their own.
-// chunk_req: cells per correction chunk; <= 0 = all cells if device memory allows,
-// else CHUNK_CELLS.
-// h16: store Z and R as half precision.
-int ensure(long long N, int d, int K, int B, int nblk, int host_io, int need_raw, long long chunk_req, int h16) {
+// Np: rows of the block order with its padding (an upper bound); rb: rows of
+// the largest block (likewise). host_io: whether an (N x d) float array is
+// staged through pinned memory (not when both the input and the output live on
+// the device). need_raw: whether an (N x d) float device buffer is needed for
+// the uploaded PCs and / or the result on its way to the host. h16: store Z
+// and R as half precision.
+int ensure(long long N, long long Np, long long rb, int d, int K, int B, int nblk, int host_io, int need_raw,
+           int h16) {
     // big buffers only grow; small ones are rebuilt when the shape changes
     const size_t es = h16 ? sizeof(__half) : sizeof(float);
     G.h16 = h16;
-    if ((size_t)N * d * es > G.capNd) { CK(dalloc(G.Z, ((size_t)N * d * es + 3) / 4)); G.capNd = (size_t)N * d * es; }
+    if ((size_t)Np * d * es > G.capNd) { CK(dalloc(G.Z, ((size_t)Np * d * es + 3) / 4)); G.capNd = (size_t)Np * d * es; }
     if (need_raw && (size_t)N * d > G.capRaw) { CK(dalloc(G.raw, N * d)); G.capRaw = (size_t)N * d; }
-    if ((size_t)N > G.capN) {
-        CK(dalloc(G.okm, N)); CK(dalloc(G.oen, N)); CK(dalloc(G.ord_blk, N)); CK(dalloc(G.lab, N));
-        CK(dalloc(G.bsort, N)); CK(dalloc(G.ord_bs, N)); CK(dalloc(G.klab, N)); G.capN = N;
+    if ((size_t)Np > G.capN) {
+        CK(dalloc(G.okm, Np)); CK(dalloc(G.oen, Np)); CK(dalloc(G.ord_blk, Np)); CK(dalloc(G.lab, Np));
+        CK(dalloc(G.klab, Np)); G.capN = Np;
     }
-    if ((size_t)N * K * es > G.capNK) { CK(dalloc(G.R, ((size_t)N * K * es + 3) / 4)); G.capNK = (size_t)N * K * es; }
-    // correction scratch, sized last so that the free-memory check sees everything else
-    long long chunk = chunk_req > 0 ? std::min(N, chunk_req) : N;
-    if ((size_t)chunk * d > G.capPc || (size_t)chunk * K > G.capRc) {
-        if (G.Pc) cudaFree(G.Pc);
-        if (G.Rc) cudaFree(G.Rc);
-        G.Pc = G.Rc = 0; G.capPc = G.capRc = 0;
-        const long long small = std::min<long long>(N, CHUNK_CELLS);
-        if (chunk_req <= 0) {
-            size_t fr = 0, tot = 0;
-            CK(cudaMemGetInfo(&fr, &tot));
-            // keep 1 GB + 16 bytes per cell free (sort scratch, cuBLAS, the caller)
-            if (fr < (size_t)N * (K + d) * sizeof(float) + ((size_t)1 << 30) + (size_t)N * 16) chunk = small;
-        }
-        if (dalloc(G.Pc, (size_t)chunk * d) || dalloc(G.Rc, (size_t)chunk * K)) {
-            if (chunk_req > 0 || chunk <= small) return __LINE__;
-            chunk = small;
-            CK(dalloc(G.Pc, (size_t)chunk * d)); CK(dalloc(G.Rc, (size_t)chunk * K));
-        }
-        G.capPc = (size_t)chunk * d; G.capRc = (size_t)chunk * K;
-    }
-    G.chunk = (int)chunk;
+    if ((size_t)rb * K * es > G.capRb) { CK(dalloc(G.Rb, ((size_t)rb * K * es + 3) / 4)); G.capRb = (size_t)rb * K * es; }
     if (!G.bad) { CK(dalloc(G.bad, 1)); CK(dalloc(G.acc, 4)); }
     if (d != G.d || K != G.K || B != G.B || nblk != G.nblk) {
         size_t BK = (size_t)B * K, Kd = (size_t)K * d;
         CK(dalloc(G.O, BK)); CK(dalloc(G.Onew, BK)); CK(dalloc(G.Oblk, BK * nblk)); CK(dalloc(G.L, BK));
         CK(dalloc(G.Prb, B)); CK(dalloc(G.Nb, B)); CK(dalloc(G.Th, B)); CK(dalloc(G.Ysum, Kd)); CK(dalloc(G.Ynew, Kd));
-        CK(dalloc(G.Yblk, Kd * nblk)); CK(dalloc(G.Y, Kd)); CK(dalloc(G.W, BK * d));
+        CK(dalloc(G.Yblk, Kd * nblk)); CK(dalloc(G.Yblk2, Kd * nblk)); CK(dalloc(G.Y, Kd)); CK(dalloc(G.W, BK * d));
         CK(dalloc(G.C, Kd)); CK(dalloc(G.Csum, Kd)); CK(dalloc(G.cnt, K));
-        CK(dalloc(G.cn, K)); CK(dalloc(G.kidx, K)); CK(dalloc(G.Yh, Kd));
+        CK(dalloc(G.cn, K)); CK(dalloc(G.kidx, K)); CK(dalloc(G.Yh, Kd)); CK(dalloc(G.Wh, BK * d));
+        CK(dalloc(G.counts, (size_t)nblk * B));
     }
     G.d = d; G.K = K; G.B = B; G.nblk = nblk;
     return ensure_pinned(host_io ? (size_t)N * d * sizeof(float) : 0);
+}
+
+// The tile tables (ntiles tiles in all, at most BT in a block) and the scratch
+// for chunks of at most CT tiles of t rows.
+int ensure_tiles(size_t ntiles, size_t BT, size_t CT, int t, int d, int K) {
+    if (ntiles > G.capTiles) {
+        CK(dalloc(G.tfirst, ntiles)); CK(dalloc(G.tn, ntiles)); CK(dalloc(G.tbatch, ntiles));
+        CK(dalloc(G.pA, ntiles)); CK(dalloc(G.pAh, ntiles));
+        G.capTiles = ntiles;
+    }
+    if (BT > G.capBT) { CK(dalloc(G.pB, BT)); G.capBT = BT; }
+    if (CT * t * d > G.capPc) { CK(dalloc(G.Pc, CT * t * d)); G.capPc = CT * t * d; }
+    if (CT * K * d > G.capTt) { CK(dalloc(G.Tt, CT * K * d)); G.capTt = CT * K * d; }
+    if (CT > G.capCT) { CK(dalloc(G.pC, CT)); G.capCT = CT; }
+    return 0;
+}
+
+// Rows per tile. The padding is about B * t / 2 rows a block; it costs work in
+// proportion, but small tiles cost more in the per-batch products (a K x d
+// matrix of sums per tile), so t only shrinks when a quarter of the rows would
+// be padding.
+int tile_rows(int B, int bs) {
+    int t = 128;
+    while (t > 16 && (double)B * t / 2 > 0.25 * bs) t /= 2;
+    return t;
 }
 
 struct Rng {
@@ -437,44 +518,41 @@ struct Rng {
     uint32_t below(uint32_t n) { return (uint32_t)(((next() >> 32) * (uint64_t)n) >> 32); }
 };
 
-// Build the two cell orders on the GPU (see "Layout" at the top): a random
-// permutation of the cells cut into blocks of bs cells, each block sorted by
-// batch (ord_blk, lab), and the positions of that order sorted by batch (bsort,
-// ord_bs). `batch` is validated and counted on the CPU. Returns 1 / 2 for a
-// batch code out of range / an empty batch, -1 for a CUDA failure.
+// Build the block order on the GPU, still without its padding (see "Layout" at
+// the top): a random permutation of the cells cut into blocks of bs cells, each
+// block sorted by batch. ord_out[p] = the cell at position p, lab_out[p] = its
+// batch; key and dbatch are scratch (N ints each; key may not be ord_out).
+// `batch` is validated and counted on the CPU. Returns 1 / 2 for a batch code
+// out of range / an empty batch, -1 for a CUDA failure.
 int build_orders(const int32_t* batch, int N, int B, int bs, int nblk, uint64_t seed,
-                 std::vector<int>& bounds, std::vector<float>& Nb) {
-    bounds.assign(B + 1, 0); Nb.resize(B);
+                 std::vector<float>& Nb, int* ord_out, int* lab_out, int* key_buf, int* dbatch) {
+    std::vector<int> count(B, 0);
+    Nb.resize(B);
     for (int i = 0; i < N; i++) {
         if ((uint32_t)batch[i] >= (uint32_t)B) return 1;
-        bounds[batch[i] + 1]++;
+        count[batch[i]]++;
     }
-    for (int b = 0; b < B; b++) { if (bounds[b + 1] == 0) return 2; Nb[b] = (float)bounds[b + 1]; bounds[b + 1] += bounds[b]; }
+    for (int b = 0; b < B; b++) { if (count[b] == 0) return 2; Nb[b] = (float)count[b]; }
     try {
         const dim3 g((N + 255) / 256);
-        thrust::device_ptr<int> ord(G.ord_blk), bsort(G.bsort), key(G.klab);
-        thrust::device_ptr<unsigned> ukey((unsigned*)G.klab);
-        int* dbatch = G.ord_bs;  // scratch until the last step
+        thrust::device_ptr<int> ord(ord_out), key(key_buf);
+        thrust::device_ptr<unsigned> ukey((unsigned*)key_buf);
         if (cudaMemcpy(dbatch, batch, (size_t)N * sizeof(int), cudaMemcpyHostToDevice) != cudaSuccess) return -1;
-        k_randkey<<<g, 256>>>((unsigned*)G.klab, N, seed * 0x2545F4914F6CDD1Dull + 0x1234567ull);
+        k_randkey<<<g, 256>>>((unsigned*)key_buf, N, seed * 0x2545F4914F6CDD1Dull + 0x1234567ull);
         thrust::sequence(thrust::device, ord, ord + N);
         thrust::sort_by_key(thrust::device, ukey, ukey + N, ord);
         if ((long long)nblk * B < (1LL << 31)) {
-            k_blockkey<int><<<g, 256>>>(G.klab, G.ord_blk, dbatch, N, bs, B);
+            k_blockkey<int><<<g, 256>>>(key_buf, ord_out, dbatch, N, bs, B);
             thrust::stable_sort_by_key(thrust::device, key, key + N, ord);
         } else {  // many tiny blocks x many batches: 64-bit keys
             long long* k64 = nullptr;
             if (cudaMalloc(&k64, (size_t)N * sizeof(long long)) != cudaSuccess) return -1;
-            k_blockkey<long long><<<g, 256>>>(k64, G.ord_blk, dbatch, N, bs, B);
+            k_blockkey<long long><<<g, 256>>>(k64, ord_out, dbatch, N, bs, B);
             thrust::device_ptr<long long> kp(k64);
             thrust::stable_sort_by_key(thrust::device, kp, kp + N, ord);
             cudaFree(k64);
         }
-        k_take<<<g, 256>>>(G.lab, dbatch, G.ord_blk, N);
-        if (cudaMemcpy(G.klab, G.lab, (size_t)N * sizeof(int), cudaMemcpyDeviceToDevice) != cudaSuccess) return -1;
-        thrust::sequence(thrust::device, bsort, bsort + N);
-        thrust::stable_sort_by_key(thrust::device, key, key + N, bsort);
-        k_take<<<g, 256>>>(G.ord_bs, G.ord_blk, G.bsort, N);
+        k_take<<<g, 256>>>(lab_out, dbatch, ord_out, N);
     } catch (...) { return -1; }
     return cudaGetLastError() == cudaSuccess ? 0 : -1;
 }
@@ -618,22 +696,28 @@ struct PcaBuf {
 } P;
 
 void free_all() {
-    float** fs[] = {&G.raw, &G.Z, &G.Pc, &G.R, &G.Rc, &G.okm, &G.oen, &G.O, &G.Onew, &G.Oblk, &G.L,
-                    &G.Prb, &G.Nb, &G.Th, &G.Ysum, &G.Ynew, &G.Yblk, &G.Y, &G.W, &G.C, &G.Csum, &G.cnt, &G.cn,
+    float** fs[] = {&G.raw, &G.Z, &G.Pc, &G.Rb, &G.Tt, &G.okm, &G.oen, &G.O, &G.Onew, &G.Oblk, &G.L,
+                    &G.Prb, &G.Nb, &G.Th, &G.Ysum, &G.Ynew, &G.Yblk, &G.Yblk2, &G.Y, &G.W, &G.C, &G.Csum, &G.cnt, &G.cn,
                     &P.data, &P.dense, &P.a, &P.b, &P.base, &P.C, &P.colsum, &P.ones, &P.W, &P.V,
                     &P.off, &P.out, &P.work};
     for (auto f : fs) { if (*f) cudaFree(*f); *f = 0; }
-    int** is[] = {&G.ord_blk, &G.lab, &G.bsort, &G.ord_bs, &G.klab, &G.kidx, &G.bad, &P.idx, &P.info};
+    int** is[] = {&G.ord_blk, &G.lab, &G.klab, &G.kidx, &G.bad, &G.counts, &G.tfirst, &G.tn, &G.tbatch,
+                  &P.idx, &P.info};
     for (auto f : is) { if (*f) cudaFree(*f); *f = 0; }
     if (G.acc) cudaFree(G.acc);
     G.acc = 0;
     if (G.Yh) cudaFree(G.Yh);
     G.Yh = 0;
+    if (G.Wh) cudaFree(G.Wh);
+    G.Wh = 0;
+    void*** ps[] = {&G.pA, &G.pAh, &G.pB, &G.pC};
+    for (auto f : ps) { if (*f) cudaFree(*f); *f = 0; }
     if (P.rowptr) cudaFree(P.rowptr);
     P.rowptr = 0;
     if (G.pinned) cudaFreeHost(G.pinned);
     G.pinned = 0; G.pinned_bytes = 0;
-    G.capNd = G.capRaw = G.capN = G.capNK = G.capPc = G.capRc = 0; G.d = G.K = G.B = G.nblk = 0;
+    G.capNd = G.capRaw = G.capN = G.capRb = G.capPc = G.capTt = G.capTiles = G.capBT = G.capCT = 0;
+    G.d = G.K = G.B = G.nblk = 0;
     P = PcaBuf();
 }
 
@@ -670,7 +754,12 @@ extern "C" void hg_free() { if (G.init) { cudaSetDevice(G.dev); free_all(); } }
 extern "C" int hg_warmup(int device, long long N, int d, int K, int B, int nblk, int pca, int h16) {
     CK(use_device(device));
     if (pca && !G.sol) CK(cusolverDnCreate(&G.sol));
-    if (N > 0) CK(ensure(N, d, K, B, nblk, 1, 1, 0, h16));
+    if (N > 0) {
+        const int bs = (int)((N + nblk - 1) / nblk), t = tile_rows(B, bs);
+        const long long tiles = N / t + (long long)nblk * B, bt = bs / t + B;
+        CK(ensure(N, tiles * t, bt * t, d, K, B, nblk, 1, 1, h16));
+        CK(ensure_tiles((size_t)tiles, (size_t)bt, (size_t)std::min<long long>(bt, CHUNK_ROWS / t), t, d, K));
+    }
     return 0;
 }
 
@@ -883,31 +972,37 @@ extern "C" int hg_run(const float* pcs, const int32_t* batch, long long N_, int 
     const int N = (int)N_;
     const int bs = std::max(1, std::min(N, (int)std::ceil((double)N * block)));
     const int nblk = (N + bs - 1) / bs;
+    if (n_clust < 2) return -4;  // the correction is fitted on one pass and applied in the next
     half = half && HAVE_F16 && !in_dev && !out_dev;
     double t0 = now();
     CK(use_device(device));
-    // Host output that is not the half-transfer path needs an (N x d) float device
-    // buffer: the upload buffer if there is one (each chunk of the last pass reads
-    // its rows of it before overwriting them), else Z if that is float, else raw.
-    CK(ensure(N, d, K, B, nblk, !in_dev || !out_dev, !in_dev || (h16 && !out_dev), chunk, h16));
+    const int t = tile_rows(B, bs);  // rows per tile
+    if ((long long)N + (long long)nblk * B * t > 0x7fffffffLL) return -5;
+    // An (N x d) float device buffer besides the caller's arrays: for the upload
+    // (host input), and for the result on its way to the host. With both, the
+    // result is written over the uploaded PCs: every chunk of the last pass has
+    // read its rows of them before it overwrites those same rows.
+    CK(ensure(N, (long long)(N / t + (long long)nblk * B) * t, (long long)(bs / t + B) * t, d, K, B, nblk,
+              !in_dev || !out_dev, !in_dev || !out_dev, h16));
     const size_t ss = h16 ? sizeof(__half) : sizeof(float);  // element size of Z and R
     auto Zat = [&](size_t row) { return (void*)((char*)G.Z + row * d * ss); };
-    auto Rat = [&](size_t row) { return (void*)((char*)G.R + row * K * ss); };
     auto tick = [&](int slot) { if (profile) { cudaDeviceSynchronize(); double t = now(); timings[slot] = t - t0; t0 = t; } };
 
     // ---- upload PCs (staged through pinned memory by worker threads) while
-    //      one thread builds the cell orders
+    //      one thread builds the cell order
     float* stage = (float*)G.pinned;
     uint16_t* stage16 = (uint16_t*)stage;
-    std::vector<int> bounds; std::vector<float> Nb;
+    std::vector<float> Nb;
     const size_t rowbytes = (size_t)d * sizeof(float), esz = half ? 2 : 4;
     const int nch = (int)std::max<size_t>(1, std::min<size_t>(256, (size_t)N * rowbytes / (2u << 20)));
     int perr = 0, cerr = 0;
+    // the order without its padding: cells in oen, their batches in klab (scratch for now)
+    int* ord_u = (int*)G.oen; int* lab_u = G.klab;
     #pragma omp parallel num_threads(nthreads)
     {
         cudaSetDevice(device);
         #pragma omp single nowait
-        { perr = build_orders(batch, N, B, bs, nblk, seed, bounds, Nb); }
+        { perr = build_orders(batch, N, B, bs, nblk, seed, Nb, ord_u, lab_u, G.lab, (int*)G.okm); }
         #pragma omp for schedule(dynamic, 1) nowait
         for (int c = 0; c < (in_dev ? 0 : nch); c++) {
             size_t e0 = (size_t)N * c / nch * d, e1 = (size_t)N * (c + 1) / nch * d;
@@ -932,11 +1027,58 @@ extern "C" int hg_run(const float* pcs, const int32_t* batch, long long N_, int 
     CK(cudaMemcpy(G.Th, Th.data(), B * sizeof(float), cudaMemcpyHostToDevice));
     CK(cudaMemsetAsync(G.bad, 0, sizeof(int), 0));
     CK(cudaMemsetAsync(G.Onew, 0, (size_t)B * K * sizeof(float), 0));
+
+    // ---- the tiles: every batch of every block cut into runs of at most t
+    //      cells, from the number of cells of each batch in each block; then
+    //      the block order with every tile filled up to t rows
+    const size_t BK = (size_t)B * K, Kd = (size_t)K * d;
+    std::vector<int> counts((size_t)nblk * B), toff(nblk + 1, 0), tfirst, tn, tbatch;
+    CK(cudaMemsetAsync(G.counts, 0, (size_t)nblk * B * sizeof(int), 0));
+    k_count<<<dim3((N + 255) / 256), 256>>>(lab_u, G.counts, N, bs, B);
+    CK(cudaMemcpy(counts.data(), G.counts, (size_t)nblk * B * sizeof(int), cudaMemcpyDeviceToHost));
+    int maxtiles = 1;
+    for (int q = 0; q < nblk; q++) {
+        int row = q * bs;
+        for (int b = 0; b < B; b++) {
+            const int cnt = counts[(size_t)q * B + b];
+            for (int off = 0; off < cnt; off += t) {
+                tfirst.push_back(row + off); tn.push_back(std::min(t, cnt - off)); tbatch.push_back(b);
+            }
+            row += cnt;
+        }
+        toff[q + 1] = (int)tfirst.size();
+        maxtiles = std::max(maxtiles, toff[q + 1] - toff[q]);
+    }
+    const int ntiles = (int)tfirst.size();
+    const int Np = ntiles * t;  // rows of the block order
+    // rows of block q: [rowoff(q), rowoff(q + 1)); cells in the first q blocks: min(N, q * bs)
+    auto rowoff = [&](int q) { return (size_t)toff[q] * t; };
+    // tiles per chunk of the PCs: `chunk` rows if the caller says so, bounded by the memory for the sums
+    const long long chunk_rows = chunk > 0 ? chunk : CHUNK_ROWS;
+    const int CT = (int)std::max<long long>(1, std::min<long long>(
+        maxtiles, std::min<long long>(chunk_rows / t, (long long)(TT_BYTES / (Kd * sizeof(float))))));
+    CK(ensure_tiles(ntiles, maxtiles, CT, t, d, K));
+    {
+        std::vector<void*> ptr(std::max(ntiles, maxtiles));
+        for (int i = 0; i < ntiles; i++) ptr[i] = G.W + (size_t)tbatch[i] * Kd;
+        CK(cudaMemcpy(G.pA, ptr.data(), (size_t)ntiles * sizeof(void*), cudaMemcpyHostToDevice));
+        for (int i = 0; i < ntiles; i++) ptr[i] = G.Wh + (size_t)tbatch[i] * Kd;
+        CK(cudaMemcpy(G.pAh, ptr.data(), (size_t)ntiles * sizeof(void*), cudaMemcpyHostToDevice));
+        for (int i = 0; i < maxtiles; i++) ptr[i] = (char*)G.Rb + (size_t)i * t * K * ss;
+        CK(cudaMemcpy(G.pB, ptr.data(), (size_t)maxtiles * sizeof(void*), cudaMemcpyHostToDevice));
+        for (int i = 0; i < CT; i++) ptr[i] = G.Pc + (size_t)i * t * d;
+        CK(cudaMemcpy(G.pC, ptr.data(), (size_t)CT * sizeof(void*), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(G.tfirst, tfirst.data(), (size_t)ntiles * sizeof(int), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(G.tn, tn.data(), (size_t)ntiles * sizeof(int), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(G.tbatch, tbatch.data(), (size_t)ntiles * sizeof(int), cudaMemcpyHostToDevice));
+    }
+    k_padidx<<<dim3((Np + 255) / 256), 256>>>(ord_u, G.ord_blk, G.tfirst, G.tn, Np, t);
+    k_padidx<<<dim3((Np + 255) / 256), 256>>>(lab_u, G.lab, G.tfirst, G.tn, Np, t);
     // Z: normalised, block order. The raw PCs stay where they are (the caller's
     // device array or the upload buffer, caller's cell order).
     const float* src = in_dev ? pcs : G.raw;
-    if (half) rows_to(h16, (const __half*)G.raw, G.ord_blk, G.Z, nullptr, N, d, 1);
-    else rows_to(h16, src, G.ord_blk, G.Z, nullptr, N, d, 1);
+    if (half) rows_to(h16, (const __half*)G.raw, G.ord_blk, G.Z, nullptr, Np, d, 1);
+    else rows_to(h16, src, G.ord_blk, G.Z, nullptr, Np, d, 1);
     tick(0);
 
     // ---- k-means on (a random sample of) Z: random cells as initial centroids, Lloyd iterations
@@ -944,10 +1086,14 @@ extern "C" int hg_run(const float* pcs, const int32_t* batch, long long N_, int 
         std::vector<int> pick(K); std::vector<float> ones(K, 1.f);
         Rng rng(seed ^ 0xABCDEF12345ull);
         // whole blocks from the front of the block order = a random sample of cells
-        const int M = km_sample <= 0 || km_sample >= N ? N : (int)std::min<long long>(N, (km_sample + bs - 1) / bs * bs);
-        for (int k = 0; k < K; k++) {  // K distinct random positions
+        const int mb = km_sample <= 0 || km_sample >= N ? nblk : (int)std::min<long long>(nblk, (km_sample + bs - 1) / bs);
+        const int Mp = (int)rowoff(mb), M = std::min(N, mb * bs);   // rows, cells
+        for (int k = 0; k < K; k++) {  // K distinct random cells (not padding rows)
             int v; bool dup;
-            do { v = rng.below(M); dup = false; for (int q = 0; q < k; q++) if (pick[q] == v) { dup = true; break; } } while (dup);
+            do {
+                v = rng.below(Mp); dup = v % t >= tn[v / t];
+                for (int q = 0; q < k && !dup; q++) if (pick[q] == v) dup = true;
+            } while (dup);
             pick[k] = v;
         }
         CK(cudaMemcpy(G.kidx, pick.data(), K * sizeof(int), cudaMemcpyHostToDevice));
@@ -956,13 +1102,16 @@ extern "C" int hg_run(const float* pcs, const int32_t* batch, long long N_, int 
         k_cupd<<<tgrid(K), 128>>>(G.Csum, G.cnt, G.C, G.cn, K, d);
         double old = -1; int it = 0;
         for (it = 1; it <= km_iters; it++) {
-            for (int s = 0; s < M; s += bs) CK(gemm_dot(Zat(s), std::min(bs, M - s), G.C, Rat(s)));
-            if (h16) k_assign<__half><<<wgrid(M), 256>>>((const __half*)G.R, G.cn, G.klab, G.okm, M, K);
-            else k_assign<float><<<wgrid(M), 256>>>(G.R, G.cn, G.klab, G.okm, M, K);
+            for (int q = 0; q < mb; q++) {  // a block's dot products, then its assignments
+                const size_t s = rowoff(q); const int n = (int)(rowoff(q + 1) - s);
+                CK(gemm_dot(Zat(s), n, G.C, G.Rb));
+                if (h16) k_assign<__half><<<wgrid(n), 256>>>((const __half*)G.Rb, G.cn, G.klab + s, G.okm + s, n, K, G.lab + s);
+                else k_assign<float><<<wgrid(n), 256>>>(G.Rb, G.cn, G.klab + s, G.okm + s, n, K, G.lab + s);
+            }
             CK(cudaMemsetAsync(G.acc, 0, sizeof(double), 0));
-            k_sum<<<dim3((M + 255) / 256), 256>>>(G.okm, M, G.acc);
-            if (h16) k_accum<__half><<<dim3((unsigned)(((long long)M * d + 255) / 256)), 256>>>((const __half*)G.Z, G.klab, G.Csum, G.cnt, M, d);
-            else k_accum<float><<<dim3((unsigned)(((long long)M * d + 255) / 256)), 256>>>(G.Z, G.klab, G.Csum, G.cnt, M, d);
+            k_sum<<<dim3((Mp + 255) / 256), 256>>>(G.okm, Mp, G.acc);
+            if (h16) k_accum<__half><<<dim3((unsigned)(((long long)Mp * d + 255) / 256)), 256>>>((const __half*)G.Z, G.klab, G.Csum, G.cnt, Mp, d);
+            else k_accum<float><<<dim3((unsigned)(((long long)Mp * d + 255) / 256)), 256>>>(G.Z, G.klab, G.Csum, G.cnt, Mp, d);
             k_cupd<<<tgrid(K), 128>>>(G.Csum, G.cnt, G.C, G.cn, K, d);
             double sb; CK(cudaMemcpy(&sb, G.acc, sizeof(double), cudaMemcpyDeviceToHost));
             double tot = (double)M - 2 * sb;
@@ -978,102 +1127,128 @@ extern "C" int hg_run(const float* pcs, const int32_t* batch, long long N_, int 
 
     // ---- Harmony
     const float c = 2.f / sigma;
-    const size_t BK = (size_t)B * K, Kd = (size_t)K * d;
-    // (Re)start the clustering for the current Z: rebuild Ysum, Y (and O) from R.
-    // first: R = softmax(c (Z Y^T - 1)) for all cells from the k-means centroids.
-    // Later Harmony iterations keep the soft assignments R of the previous one
-    // (as the original Harmony does; brisc recomputes them without the diversity
-    // penalty, which costs a pass over R and gives the same result in practice).
-    auto restart = [&](int first) -> int {
-        if (first) {
-            for (int s = 0; s < N; s += bs) CK(gemm_dot(Zat(s), std::min(bs, N - s), G.Y, Rat(s)));
-            CK(cudaMemsetAsync(G.Oblk, 0, nblk * BK * sizeof(float), 0));
-            softmax(G.R, nullptr, G.lab, G.okm, G.oen, G.Oblk, N, K, B, bs, c, 0, 1);
-        }
-        for (int s = 0, q = 0; s < N; s += bs, q++)
-            CK(gemm_rtx(Rat(s), Zat(s), std::min(bs, N - s), G.Yblk + q * Kd));
-        k_reset<<<tgrid(K), 128>>>(G.O, G.Oblk, G.Ysum, G.Yblk, G.Y, nblk, B, K, d);
-        return 0;
-    };
-    auto objective = [&](double& obj) -> int {
+    // the objective, from the per-cell terms of the first n rows holding `cells` cells (scaled up to all)
+    auto objective = [&](double& obj, int n, int cells) -> int {
         CK(cudaMemsetAsync(G.acc, 0, 3 * sizeof(double), 0));
-        k_sum<<<dim3((N + 255) / 256), 256>>>(G.okm, N, G.acc);
-        k_sum<<<dim3((N + 255) / 256), 256>>>(G.oen, N, G.acc + 1);
+        k_sum<<<dim3((n + 255) / 256), 256>>>(G.okm, n, G.acc);
+        k_sum<<<dim3((n + 255) / 256), 256>>>(G.oen, n, G.acc + 1);
         k_div<<<tgrid(K), 128>>>(G.O, G.Prb, G.Th, G.acc + 2, B, K);
         double a[3]; CK(cudaMemcpy(a, G.acc, sizeof(a), cudaMemcpyDeviceToHost));
-        obj = 2 * a[0] + sigma * a[1] + sigma * a[2];
+        obj = (2 * a[0] + sigma * a[1]) * ((double)N / cells) + sigma * a[2];
         return 0;
     };
-    CK(restart(1));
-    double prev, obj = 0; CK(objective(prev));
-    int it, conv = 0;
+    // The initial soft assignments, from the k-means centroids and without the
+    // diversity penalty: R = softmax(c (Z Y^T - 1)), block by block, for the
+    // cluster sizes O and the sums R^T Z that the first iteration starts from.
+    // Only on as many blocks as hold FIRST_PASS_CELLS cells per cluster; the
+    // others are taken to look like them.
+    const int fb = (int)std::max<long long>(1, std::min<long long>(nblk, ((long long)FIRST_PASS_CELLS * K + bs - 1) / bs));
+    CK(cudaMemsetAsync(G.Oblk, 0, nblk * BK * sizeof(float), 0));
+    for (int q = 0; q < fb; q++) {
+        const size_t s = rowoff(q); const int n = (int)(rowoff(q + 1) - s);
+        CK(gemm_dot(Zat(s), n, G.Y, G.Rb));
+        softmax(G.Rb, nullptr, G.lab + s, G.okm + s, G.oen + s, G.Oblk + q * BK, n, K, B, n, c, 0, 1);
+        CK(gemm_rtx(G.Rb, Zat(s), n, G.Yblk + q * Kd));
+    }
+    if (fb < nblk) k_extrap<<<tgrid(K), 128>>>(G.Oblk, G.Yblk, nblk, fb, N, bs, B, K, d);
+    k_reset<<<tgrid(K), 128>>>(G.O, G.Oblk, G.Ysum, G.Yblk, G.Y, nblk, B, K, d);
+    double prev, obj = 0; CK(objective(prev, (int)rowoff(fb), std::min(N, fb * bs)));
+
+    // The result, caller's cell order: the caller's device array (which may be
+    // the PCs themselves), or the upload buffer on its way to the host. With
+    // the half-transfer path only the correction goes back, as float16.
+    float* fdst = out_dev ? out : G.raw;
+    int it, conv = 0, final_it = 0;
     for (it = 1; it <= max_iter; it++) {
-        int ps = -1;  // previously updated block
         for (int ci = 0; ci < n_clust; ci++) {
-            int last = ci == n_clust - 1;
+            // The ridge regression is fitted on the pass before the last (`fit`:
+            // the sums R_b^T P_b of every batch go into W) and applied in the
+            // last one, to that pass's soft assignments, block by block.
+            const int last = ci == n_clust - 1, fit = ci == n_clust - 2;
+            if (fit) CK(cudaMemsetAsync(G.W, 0, BK * d * sizeof(float), 0));
+            int ps = -1;  // previously updated block
             for (int q = 0; q < nblk; q++) {
-                int s = q * bs, n = std::min(bs, N - s);
-                void* Rb = Rat(s); const void* Zb = Zat(s);
+                const size_t s = rowoff(q); const int n = (int)(rowoff(q + 1) - s);
+                void* Zb = Zat(s);
                 k_between<<<wgrid(K), 256>>>(G.O, G.Onew, ps < 0 ? nullptr : G.Oblk + ps * BK, G.Oblk + q * BK,
                                              G.L, G.Prb, G.Ysum, G.Ynew, ps < 0 ? nullptr : G.Yblk + ps * Kd,
                                              G.Y, B, K, d, G.Th);
-                CK(gemm_dot(Zb, n, G.Y, Rb));
-                softmax(Rb, G.L, G.lab + s, G.okm + s, G.oen + s, G.Onew, n, K, B, n, c, 1, last);
-                CK(gemm_rtx(Rb, Zb, n, G.Ynew));
+                CK(gemm_dot(Zb, n, G.Y, G.Rb));
+                softmax(G.Rb, G.L, G.lab + s, G.okm + s, G.oen + s, G.Onew, n, K, B, n, c, 1, 1);
+                CK(gemm_rtx(G.Rb, Zb, n, G.Ynew));
                 ps = q;
+                if (!fit && !last) continue;
+                // ---- the per-batch products, on chunks of the block's tiles: the
+                // chunk's rows of the PCs are gathered into Pc, R is where it is
+                const int delta_only = final_it && half;  // half-transfer path: only the correction goes back
+                for (int t0 = toff[q]; t0 < toff[q + 1]; t0 += CT) {
+                    const int nt = std::min(CT, toff[q + 1] - t0), g = nt * t;   // tiles, rows
+                    const int* idx = G.ord_blk + (size_t)t0 * t;                  // the rows' cells
+                    const void* Rt = (char*)G.Rb + (size_t)(t0 - toff[q]) * t * K * ss;
+                    if (fit) {
+                        // W[batch] += R^T P of every tile, in one batched product
+                        if (h16) {
+                            if (half) rows((const __half*)G.raw, idx, (__half*)G.Pc, nullptr, g, d, 0);
+                            else rows(src, idx, (__half*)G.Pc, nullptr, g, d, 0);
+                            CK(cublasGemmStridedBatchedEx(G.h, CUBLAS_OP_N, CUBLAS_OP_T, d, K, t, &ONE, G.Pc, CUDA_R_16F, d,
+                                                          (long long)t * d, Rt, CUDA_R_16F, K, (long long)t * K, &ZERO,
+                                                          G.Tt, CUDA_R_32F, d, (long long)Kd, nt, CUBLAS_COMPUTE_32F,
+                                                          CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                        } else {
+                            if (half) rows((const __half*)G.raw, idx, G.Pc, nullptr, g, d, 0);
+                            else rows(src, idx, G.Pc, nullptr, g, d, 0);
+                            CK(cublasSgemmStridedBatched(G.h, CUBLAS_OP_N, CUBLAS_OP_T, d, K, t, &ONE, G.Pc, d, (long long)t * d,
+                                                         (const float*)Rt, K, (long long)t * K, &ZERO, G.Tt, d, (long long)Kd, nt));
+                        }
+                        k_tsum<<<dim3((unsigned)(((long long)nt * Kd + 255) / 256)), 256>>>(G.Tt, G.tbatch + t0, G.W, nt, (int)Kd);
+                        continue;
+                    }
+                    // P - R W[batch] (or just R W[batch]), every tile with its batch's W
+                    if (!delta_only) {
+                        if (half) rows((const __half*)G.raw, idx, G.Pc, nullptr, g, d, 0);
+                        else rows(src, idx, G.Pc, nullptr, g, d, 0);
+                    }
+                    const float* al = delta_only ? &ONE : &NEG1; const float* be = delta_only ? &ZERO : &ONE;
+                    void** pBt = G.pB + (t0 - toff[q]);
+                    if (h16)
+                        CK(cublasGemmBatchedEx(G.h, CUBLAS_OP_N, CUBLAS_OP_N, d, t, K, al, (const void* const*)(G.pAh + t0),
+                                               CUDA_R_16F, d, (const void* const*)pBt, CUDA_R_16F, K, be,
+                                               (void* const*)G.pC, CUDA_R_32F, d, nt, CUBLAS_COMPUTE_32F,
+                                               CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                    else
+                        CK(cublasSgemmBatched(G.h, CUBLAS_OP_N, CUBLAS_OP_N, d, t, K, al, (const float* const*)(G.pA + t0), d,
+                                              (const float* const*)pBt, K, be, (float* const*)G.pC, d, nt));
+                    // ... written straight to where it is needed: normalised into Z for
+                    // the next iteration, or to the result (caller's order)
+                    if (!final_it) rows_to(h16, (const float*)G.Pc, nullptr, Zat((size_t)t0 * t), nullptr, g, d, 2);
+                    else if (delta_only) k_rows_to_half<<<wgrid(g), 256>>>(G.Pc, (__half*)G.raw, idx, g, d);
+                    else rows((const float*)G.Pc, nullptr, fdst, idx, g, d, 0);
+                }
+                // the block's sums R^T Z with its corrected Z: the next iteration starts from them
+                if (last && !final_it) CK(gemm_rtx(G.Rb, Zb, n, G.Yblk2 + q * Kd));
             }
-        }
-        k_between<<<wgrid(K), 256>>>(G.O, G.Onew, G.Oblk + ps * BK, nullptr, G.L, G.Prb, G.Ysum, G.Ynew,
-                                     G.Yblk + ps * Kd, G.Y, B, K, d, G.Th);
-        CK(objective(obj));
-        conv = prev - obj < tol * std::fabs(prev);
-        const int final_it = conv || it == max_iter;
-        // ---- ridge correction, chunk by chunk in batch order. Per chunk the rows
-        // of R and of the raw PCs are gathered into Rc / Pc; a batch can span chunks.
-        const int delta_only = final_it && half;  // half-transfer path: last pass returns only the correction
-        // Final result, caller's cell order. Writing it over the PCs themselves (the
-        // caller's array when out == pcs, or the upload buffer) is safe: every chunk
-        // has gathered its rows before it overwrites those same rows.
-        float* fdst = out_dev ? out : (in_dev && !h16 ? G.Z : G.raw);
-        const int C = G.chunk;
-        auto gather = [&](int j0, int n) {
-            rows_from(h16, G.R, G.bsort + j0, G.Rc, nullptr, n, K, 0);
-            if (half) rows((const __half*)G.raw, G.ord_bs + j0, G.Pc, nullptr, n, d, 0);
-            else rows(src, G.ord_bs + j0, G.Pc, nullptr, n, d, 0);
-        };
-        // pass 1: W_b = Rs_b^T Ps_b for every batch
-        for (int j0 = 0; j0 < N; j0 += C) {
-            const int n = std::min(C, N - j0);
-            gather(j0, n);
-            for (int b = 0; b < B; b++) {
-                const int s = std::max(bounds[b], j0), e = std::min(bounds[b + 1], j0 + n);
-                if (s >= e) continue;
-                CK(cublasSgemm(G.h, CUBLAS_OP_N, CUBLAS_OP_T, d, K, e - s, &ONE, G.Pc + (size_t)(s - j0) * d, d,
-                               G.Rc + (size_t)(s - j0) * K, K, s > bounds[b] ? &ONE : &ZERO, G.W + b * Kd, d));
+            k_between<<<wgrid(K), 256>>>(G.O, G.Onew, G.Oblk + ps * BK, nullptr, G.L, G.Prb, G.Ysum, G.Ynew,
+                                         G.Yblk + ps * Kd, G.Y, B, K, d, G.Th);
+            if (last && final_it) break;
+            CK(objective(obj, Np, N));
+            if (fit) {
+                // Converged? Asked one pass before the end of the iteration (the last pass
+                // has to know whether it writes the result): the objective after this pass
+                // against the one at the end of the previous iteration.
+                conv = prev - obj < tol * std::fabs(prev);
+                final_it = conv || it == max_iter;
+                k_ridge<<<tgrid((long long)K * d), 128>>>(G.W, G.O, G.Prb, G.Nb, B, K, d, alpha);
+                if (h16) k_tohalf<<<tgrid((long long)BK * d), 128>>>(G.W, G.Wh, (int)(BK * d));
             }
-        }
-        k_ridge<<<tgrid((long long)K * d), 128>>>(G.W, G.O, G.Prb, G.Nb, B, K, d, alpha);
-        // pass 2: Ps_b - Rs_b W_b, written straight to where it is needed: normalised
-        // into Z (block order) for the next iteration, or to the output (caller's order)
-        for (int j0 = 0; j0 < N; j0 += C) {
-            const int n = std::min(C, N - j0);
-            if (N > C) gather(j0, n);
-            for (int b = 0; b < B; b++) {
-                const int s = std::max(bounds[b], j0), e = std::min(bounds[b + 1], j0 + n);
-                if (s >= e) continue;
-                CK(cublasSgemm(G.h, CUBLAS_OP_N, CUBLAS_OP_N, d, e - s, K, delta_only ? &ONE : &NEG1, G.W + b * Kd, d,
-                               G.Rc + (size_t)(s - j0) * K, K, delta_only ? &ZERO : &ONE, G.Pc + (size_t)(s - j0) * d, d));
-            }
-            if (!final_it) rows_to(h16, (const float*)G.Pc, nullptr, G.Z, G.bsort + j0, n, d, 1);
-            else if (half) k_rows_to_half<<<wgrid(n), 256>>>(G.Pc, (__half*)G.Z, G.ord_bs + j0, n, d);
-            else rows((const float*)G.Pc, nullptr, fdst, G.ord_bs + j0, n, d, 0);
+            if (last) prev = obj;
         }
         if (final_it) break;
-        CK(restart(0));
-        prev = obj;
+        // restart the clustering on the corrected Z: Ysum and Y from the blocks' new sums
+        CK(cudaMemcpyAsync(G.Yblk, G.Yblk2, nblk * Kd * sizeof(float), cudaMemcpyDeviceToDevice, 0));
+        k_reset<<<tgrid(K), 128>>>(G.O, G.Oblk, G.Ysum, G.Yblk, G.Y, nblk, B, K, d);
     }
     info[0] = std::min(it, max_iter); info[2] = conv; info[3] = half;
-    const char* dl = half ? (const char*)G.Z : (const char*)(in_dev && !h16 ? G.Z : G.raw);  // what to download
+    const char* dl = (const char*)G.raw;  // what to download
     tick(2);
     if (out_dev) { if (profile) timings[3] = 0; return 0; }
 

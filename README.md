@@ -26,37 +26,39 @@ an RTX 3090 (24 GB).
 
 | dataset | cells | batches | harmonypy 2.1 | brisc | **eca (CPU)** | **eca (GPU)** | rapids-singlecell 0.18 |
 |---|---|---|---|---|---|---|---|
-| dkd | 39k | 11 | 0.81 s | 173 ms | **30 ms** | **5.9 ms** | 94 ms |
-| gtex_v9 | 208k | 15 | 2.03 s | 554 ms | **93 ms** | **19.6 ms** | 263 ms |
-| hypomap | 384k | 24 | 3.06 s | 560 ms | **120 ms** | **20.5 ms** | 412 ms |
-| immune_cell_atlas | 325k | 12 | 2.53 s | 513 ms | **104 ms** | **22.0 ms** | 352 ms |
-| mouse_pancreas_atlas | 291k | 56 | 3.93 s | 503 ms | **102 ms** | **19.8 ms** | 342 ms |
+| dkd | 39k | 11 | 0.81 s | 173 ms | **30 ms** | **6.0 ms** | 94 ms |
+| gtex_v9 | 208k | 15 | 2.03 s | 554 ms | **93 ms** | **16.0 ms** | 263 ms |
+| hypomap | 384k | 24 | 3.06 s | 560 ms | **120 ms** | **20.1 ms** | 412 ms |
+| immune_cell_atlas | 325k | 12 | 2.53 s | 513 ms | **104 ms** | **18.1 ms** | 352 ms |
+| mouse_pancreas_atlas | 291k | 56 | 3.93 s | 503 ms | **102 ms** | **21.1 ms** | 342 ms |
 
 ### Real data: peak memory (input not counted)
 
 Host memory for the CPU methods, GPU memory for the GPU methods. The CPU
 figure includes the result array (the same size as the input); with
-`out=PCs` (correction in place) it is 78 MiB on hypomap.
+`out=PCs` (correction in place) it is 78 MiB on hypomap. The GPU figure
+likewise includes the result array.
 
 | dataset | input | brisc | **eca (CPU)** | **eca (GPU)** | rapids-singlecell |
 |---|---|---|---|---|---|
-| dkd | 7 MiB | 47 MiB | **33 MiB** | **72 MiB** | 68 MiB |
-| gtex_v9 | 40 MiB | 184 MiB | **105 MiB** | **286 MiB** | 298 MiB |
-| hypomap | 73 MiB | 311 MiB | **176 MiB** | **516 MiB** | 684 MiB |
-| immune_cell_atlas | 62 MiB | 269 MiB | **152 MiB** | **438 MiB** | 460 MiB |
-| mouse_pancreas_atlas | 55 MiB | 245 MiB | **140 MiB** | **400 MiB** | 388 MiB |
+| dkd | 7 MiB | 47 MiB | **33 MiB** | **36 MiB** | 68 MiB |
+| gtex_v9 | 40 MiB | 184 MiB | **105 MiB** | **84 MiB** | 298 MiB |
+| hypomap | 73 MiB | 311 MiB | **176 MiB** | **150 MiB** | 684 MiB |
+| immune_cell_atlas | 62 MiB | 269 MiB | **152 MiB** | **130 MiB** | 460 MiB |
+| mouse_pancreas_atlas | 55 MiB | 245 MiB | **140 MiB** | **128 MiB** | 388 MiB |
 
 ### Large inputs (synthetic data)
 
 | cells | brisc | **eca (CPU)** | **eca (GPU)** | rapids-singlecell |
 |---|---|---|---|---|
-| 1M | 2.40 s | **0.35 s** | **0.09 s** | 0.77 s |
-| 10M | 22.8 s | **3.4 s** | **0.62 s** | 3.27 s |
-| 24M | | | **1.9 s** | |
-| 40M | | | **2.9 s** | |
+| 1M | 2.40 s | **0.35 s** | **0.07 s** | 0.77 s |
+| 10M | 22.8 s | **3.4 s** | **0.54 s** | 3.27 s |
+| 24M | | | **1.6 s** | |
+| 40M | | | **2.2 s** | |
+| 64M | | | **3.7 s** | |
 
-A 24 GB card takes up to 40M cells (corrected in place on the GPU, 24.4 GB in
-use).
+A 24 GB card takes up to 64M cells (corrected in place on the GPU, 21.5 GB in
+use; 40M cells take 14.1 GB).
 
 ### Integration quality
 
@@ -79,8 +81,8 @@ methods to within seed-to-seed noise. On hypomap, for example, they are about
   30,000 sampled cells, not a standard benchmark such as scIB.
 - Inputs of 1M cells and more are the hypomap PCs resampled with noise and
   extra batch shifts (480 batches). They show speed and memory, not
-  integration quality on a real atlas of that size. The 24M and 40M times are
-  first calls.
+  integration quality on a real atlas of that size. The 24M, 40M and 64M times
+  are first calls, in place.
 - harmonypy was run once per dataset and its memory was not measured. On
   mouse_pancreas_atlas it stopped at 10 iterations without converging, with a
   slightly lower purity (0.970 against 0.979 for the others).
@@ -151,26 +153,26 @@ Both functions take the same parameters with the same defaults.
 | `num_clusters` | `min(100, cells / 30)` | number of clusters |
 | `max_iterations` | 10 | maximum number of Harmony iterations |
 | `tolerance` | 0.01 | converged when the objective changes by less than this, relatively |
-| `max_clustering_iterations` | 2 | clustering passes per Harmony iteration (CPU: at least 2) |
+| `max_clustering_iterations` | 2 | clustering passes per Harmony iteration (at least 2) |
 | `block_proportion` | 0.1 | fraction of the cells updated at a time |
 | `precision` | `'auto'` | `'half'`, `'float32'` or `'auto'`; see below |
 | `seed` | 0 | random seed |
 
 ## Half-precision storage
 
-The large working arrays are stored as float16 by default: on the CPU a copy
-of the PCs and the normalised PCs, both in block order; on the GPU the
-normalised PCs and the cells x clusters soft assignments. The arithmetic
-accumulates in float32, and the output is computed from the float32 input.
+The large working arrays are stored as float16 by default: the normalised
+PCs in block order, and with them on the CPU a copy of the PCs, on the GPU
+the soft assignments of the block being updated. The arithmetic accumulates
+in float32, and the output is computed from the float32 input.
 
 | | CPU | GPU |
 |---|---|---|
-| speed | same as float32 (within 3%) | about 18% faster |
-| working memory per cell (50 PCs, 100 clusters) | 208 bytes (float32: 408) | 340 bytes (float32: 640) |
+| speed | same as float32 (within 3%) | 27-34% faster |
+| working memory per cell (50 PCs, 100 clusters) | 208 bytes (float32: 408) | about 160 bytes (float32: 300) |
 | needs | F16C (any x86-64 with AVX2) | tensor cores (RTX 20 series and later) |
 
-On the CPU the result array (200 bytes per cell) comes on top unless the
-input is corrected in place. `precision='auto'` uses half precision where the
+The result array (200 bytes per cell) comes on top unless the input is
+corrected in place. `precision='auto'` uses half precision where the
 hardware supports it and falls back to float32 otherwise. The result differs
 from float32's by 0.02-0.2%, against 1.3-5.9% between two seeds; the
 integration metrics do not change.
@@ -184,13 +186,13 @@ integration metrics do not change.
   each iteration starts from the previous one's centroids and counts.
 - **Centroids are updated after every block**, so an iteration needs 2
   clustering passes rather than 4.
-- **The soft assignments are never stored (CPU).** The cells x clusters
-  matrix is the largest array of Harmony. Here a chunk of it lives in cache
-  while its sums are taken, and the correction is applied to it there: the
-  ridge regression is fitted on the sums of one clustering pass and applied to
-  the soft assignments of the next. No pass writes that matrix out or reads
-  it back, and the first, penalty-free pass only visits enough blocks to
-  estimate the cluster sizes.
+- **The soft assignments are never stored.** The cells x clusters matrix is
+  the largest array of Harmony. Here only a piece of it exists at a time (a
+  chunk in cache on the CPU, one block on the GPU) while its sums are taken,
+  and the correction is applied to it there: the ridge regression is fitted
+  on the sums of one clustering pass and applied to the soft assignments of
+  the next. No pass writes that matrix out or reads it back, and the first,
+  penalty-free pass only visits enough blocks to estimate the cluster sizes.
 - **Hand-written kernels (CPU).** On x86-64 Linux the inner loop (three matrix
   products on narrow shapes, and the softmax with its 100 exponentials per
   cell, which costs more than any of the products) uses kernels written for
@@ -204,8 +206,10 @@ integration metrics do not change.
   hash table does it in 2-18 ms, and a pandas Categorical's codes are used as
   they are.
 - **GPU**: the whole pipeline (ordering, k-means, clustering, correction) runs
-  on the GPU, the matrix products use cuBLAS and the tensor cores, and the
-  correction works in chunks to save memory.
+  on the GPU and the matrix products use cuBLAS and the tensor cores. The
+  block order is laid out so that every 128 rows hold cells of one batch,
+  which turns the per-batch products of the correction into one batched call
+  for all the batches of a block.
 
 ## Things to know
 
@@ -219,15 +223,15 @@ integration metrics do not change.
   arithmetic, another order. The kernels were only run on one Intel CPU
   (i9-10900X); the AVX2 figures come from that CPU with the build and
   OpenBLAS restricted to Haswell instructions, not from an AVX2-only machine.
-- **The CPU version fits the correction one pass early.** The ridge
-  regression uses the soft assignments of the pass before the last and is
-  applied to those of the last pass (which is why it needs at least two
-  passes per iteration), and convergence is tested one pass before the end of
-  an iteration. Against fitting and applying on the same pass, the embedding
-  differs by 0.05-1.9%, where another seed changes it by 0.5-4.7%; the
-  integration metrics agree within their seed-to-seed spread, and the number
-  of iterations is the same on most runs (one more or one fewer on some).
-  The GPU version still stores the soft assignments.
+- **The correction is fitted one pass early.** The ridge regression uses the
+  soft assignments of the pass before the last and is applied to those of the
+  last pass (which is why an iteration needs at least two passes), and
+  convergence is tested one pass before the end of an iteration. Against
+  fitting and applying on the same pass (measured on the CPU version), the
+  embedding differs by 0.05-1.9%, where another seed changes it by 0.5-4.7%;
+  the integration metrics agree within their seed-to-seed spread, and the
+  number of iterations is the same on most runs (one more or one fewer on
+  some).
 - **Not bit-identical to brisc.** The difference is about that of another seed
   (the random numbers, the initialisation and the order of the updates
   differ).
