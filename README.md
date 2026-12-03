@@ -1,5 +1,7 @@
 # eca-harmony
 
+为 ECA 项目定制的快速 Harmony 算法，借鉴了 brisc 等其他项目。
+
 Fast [Harmony](https://github.com/immunogenomics/harmony) batch correction
 (the Harmony2 model) on a matrix of principal components, in three
 implementations:
