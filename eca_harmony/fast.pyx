@@ -73,11 +73,64 @@ cdef extern from * nogil:
     static inline void half_to_float(float* dst, const uint16_t* src, size_t n) {}
     static inline void float_to_half(uint16_t* dst, const float* src, size_t n) {}
     #endif
+    // rows of K floats, ld floats apart in src, to a dense destination
+    static inline void stream_rows(float* dst, const float* src, size_t rows, size_t K, size_t ld) {
+    #if defined(__AVX__)
+        for (size_t r = 0; r < rows; r++, dst += K, src += ld) {
+            size_t i = 0;
+            while (i < K && ((uintptr_t)(dst + i) & 31)) { dst[i] = src[i]; i++; }
+            for (; i + 8 <= K; i += 8) _mm256_stream_ps(dst + i, _mm256_loadu_ps(src + i));
+            for (; i < K; i++) dst[i] = src[i];
+        }
+        _mm_sfence();
+    #else
+        for (size_t r = 0; r < rows; r++) memcpy(dst + r * K, src + r * ld, K * sizeof(float));
+    #endif
+    }
+    // dense rows of K float16 to rows ld floats apart
+    static inline void half_rows(float* dst, size_t ld, const uint16_t* src, size_t rows, size_t K) {
+        if (ld == K) half_to_float(dst, src, rows * K);
+        else for (size_t r = 0; r < rows; r++) half_to_float(dst + r * ld, src + r * K, K);
+    }
     """
     void stream_copy(float* dst, const float* src, size_t n)
+    void stream_rows(float* dst, const float* src, size_t rows, size_t K, size_t ld)
+    void half_rows(float* dst, size_t ld, const unsigned short* src, size_t rows, size_t K)
     void half_to_float(float* dst, const unsigned short* src, size_t n)
     void float_to_half(unsigned short* dst, const float* src, size_t n)
     int FAST_HAVE_F16C
+
+
+cdef extern from "gemm512.h" nogil:
+    int gk_have_avx512()
+    void gk_dot(const float* Z, long n, int d, const float* Yt, int Kp, float* out,
+                long ldo, int K)
+    void gk_sum(const float* X, const float* R, long ldr, long n, int d, int K,
+                float* At, int Kp)
+    void gk_apply(float* Z, const float* R, long ldr, long n, int d, int K,
+                  const float* W, long ldw)
+
+
+# 'auto': the AVX-512 kernels of gemm512.h where the CPU has AVX-512, the BLAS
+# elsewhere; 'blas': always the BLAS. Also set by ECA_HARMONY_KERNELS.
+kernels = 'auto'
+# per-thread accumulators of the correction's sums are used up to this size
+fuse_limit_mb = 512
+
+
+def avx512_kernels():
+    """Whether `run()` uses the hand-written AVX-512 kernels on this machine."""
+    import os
+    return kernels != 'blas' and os.environ.get('ECA_HARMONY_KERNELS', 'auto') != 'blas' \
+        and bool(gk_have_avx512())
+
+
+def _aligned(shape, zero=False):
+    # a float32 array whose data starts on a 64-byte boundary
+    n = int(np.prod(shape))
+    buf = (np.zeros if zero else np.empty)(n * 4 + 64, np.uint8)
+    off = (-buf.ctypes.data) % 64
+    return buf[off:off + n * 4].view(np.float32).reshape(shape)
 
 
 def half_supported():
@@ -194,6 +247,16 @@ def run(const float[:, ::1] P, float[:, ::1] Z, float[:, ::1] R,
     cdef int N = P.shape[0], d = P.shape[1], K = Y.shape[0]
     cdef int nblk = (N + bs - 1) / bs, T = num_threads
     cdef int CH = max(32, min(256, bs / (4 * T)))
+    # With the AVX-512 kernels (gemm512.h): a thread's chunk of R has its rows
+    # padded to Kp floats, so that they start on cache lines; Yt = (2 / sigma)
+    # Y^T; and the sums R^T Z, R^T P are accumulated transposed, as [PC, cluster]
+    cdef bint k512 = avx512_kernels()
+    cdef int Kp = (K + 15) / 16 * 16
+    cdef int ldr = Kp if k512 else K        # row stride of Rbuf
+    cdef int ya = 1 if k512 else d          # [k, j] of an accumulator is at
+    cdef int yb = Kp if k512 else 1         # k * ya + j * yb
+    cdef int asz = d * Kp if k512 else K * d
+    cdef int lr
     cdef float c = <float> 2 / sigma, one = 1, zero = 0, neg1 = -1, cinv = sigma / 2
     cdef char tN = b'N', tT = b'T'
     cdef int i, j, k, b, q, t, s, e, n, s0, e0, nch, ci, it = 0, phase, want, \
@@ -221,7 +284,7 @@ def run(const float[:, ::1] P, float[:, ::1] Z, float[:, ::1] R,
     # Accumulate the correction's per-batch sums T[b] = R_b^T P_b during the
     # last clustering pass, in per-thread accumulators (first touched rows
     # only; see `rng`), unless those would be too large (very many batches)
-    cdef bint fuse = <long long> T * B * K * d * 4 <= (<long long> 512 << 20)
+    cdef bint fuse = <long long> T * B * K * d * 4 <= (<long long> fuse_limit_mb << 20)
 
     cdef float[:, ::1] O = np.zeros((B, K), np.float32)
     cdef float[:, :, ::1] Oblk = np.zeros((nblk, B, K), np.float32)
@@ -229,7 +292,8 @@ def run(const float[:, ::1] P, float[:, ::1] Z, float[:, ::1] R,
     cdef float[:, ::1] Lg = np.zeros((B, K), np.float32)
     cdef float[:, ::1] Ysum = np.zeros((K, d), np.float32)
     cdef float[:, :, ::1] Yblk = np.zeros((nblk, K, d), np.float32)
-    cdef float[:, :, ::1] Yacc = np.zeros((T, K, d), np.float32)
+    cdef float[:, ::1] Yacc = np.zeros((T, asz), np.float32)
+    cdef float[:, ::1] Yt = _aligned((d, Kp), zero=True)
     cdef float[:, :, ::1] W = np.zeros((B, K, d), np.float32)
     cdef float[:, ::1] icpt = np.zeros((K, d), np.float32)
     cdef float[::1] cs = np.zeros(K, np.float32)
@@ -241,10 +305,10 @@ def run(const float[:, ::1] P, float[:, ::1] Z, float[:, ::1] R,
     cdef int[:, ::1] rstart = np.zeros((nblk, B + 1), np.int32)
     cdef vector[int] seg_s, seg_e, task_first, task_batch, task_part
     cdef float[:, :, ::1] Tpart
-    cdef float[:, ::1] Rbuf = np.empty((T, CH * K), np.float32)   # a thread's chunk of R
+    cdef float[:, ::1] Rbuf = _aligned((T, CH * ldr))   # a thread's chunk of R
     cdef float[:, ::1] Zbuf = np.empty((T, CH * d), np.float32)   # ... and of Z
     cdef unsigned short[:, ::1] Hbuf = np.empty((T, CH * K if h16 else 1), np.uint16)
-    cdef float[:, :, :, ::1] Tacc = np.zeros((T if fuse else 1, B if fuse else 1, K, d), np.float32)
+    cdef float[:, :, ::1] Tacc = np.zeros((T if fuse else 1, B if fuse else 1, asz), np.float32)
     # rng[t] = (first, last) batch thread t has seen in the current block. A
     # thread's chunks are contiguous and the block is sorted by batch, so these
     # are the only rows of its accumulators that are set (and need folding).
@@ -312,6 +376,7 @@ def run(const float[:, ::1] P, float[:, ::1] Z, float[:, ::1] R,
             norm = <float> 1 / sqrt(norm)
             for j in range(d):
                 Y[i, j] = Y[i, j] * norm
+                Yt[j, i] = c * Y[i, j]
         for it in range(0, max_iter + 1):
             for ci in range(1 if it == 0 else n_clust):
                 want = it == 0 or ci == n_clust - 1
@@ -337,7 +402,7 @@ def run(const float[:, ::1] P, float[:, ::1] Z, float[:, ::1] R,
                         memset(&W[0, 0, 0], 0, <size_t> B * K * d * sizeof(float))
                     with parallel(num_threads=T):
                         t = threadid()
-                        memset(&Yacc[t, 0, 0], 0, <size_t> K * d * sizeof(float))
+                        memset(&Yacc[t, 0], 0, <size_t> asz * sizeof(float))
                         acc[t, 0] = 0
                         acc[t, 1] = 0
                         rng[t, 0] = B
@@ -355,8 +420,11 @@ def run(const float[:, ::1] P, float[:, ::1] Z, float[:, ::1] R,
                             else:
                                 zp = &Z[s, 0]
                             # chunk of R = (2 / sigma) Z Y^T, then in place to the soft assignments
-                            sgemm(&tT, &tN, &K, &n, &d, &c, &Y[0, 0], &d, zp, &d,
-                                  &zero, rb, &K)
+                            if k512:
+                                gk_dot(zp, n, d, &Yt[0, 0], Kp, rb, ldr, K)
+                            else:
+                                sgemm(&tT, &tN, &K, &n, &d, &c, &Y[0, 0], &d, zp, &d,
+                                      &zero, rb, &K)
                             kms = 0
                             ens = 0
                             for i in range(s, e):
@@ -368,10 +436,10 @@ def run(const float[:, ::1] P, float[:, ::1] Z, float[:, ::1] R,
                                         hi = bb - 1
                                     memset(&Oacc[t, hi + 1, 0], 0, <size_t> (bb - hi) * K * sizeof(float))
                                     if last and fuse:
-                                        memset(&Tacc[t, hi + 1, 0, 0], 0,
-                                               <size_t> (bb - hi) * K * d * sizeof(float))
+                                        memset(&Tacc[t, hi + 1, 0], 0,
+                                               <size_t> (bb - hi) * asz * sizeof(float))
                                     rng[t, 1] = bb
-                                r = rb + <size_t> (i - s) * K
+                                r = rb + <size_t> (i - s) * ldr
                                 l = &Lg[bb, 0]
                                 op = &Oacc[t, bb, 0]
                                 # exponents relative to the cell's largest one
@@ -409,8 +477,11 @@ def run(const float[:, ::1] P, float[:, ::1] Z, float[:, ::1] R,
                                     half_to_float(r, hb + <size_t> (i - s) * K, K)
                                 for j in range(K):
                                     op[j] = op[j] + r[j]
-                            sgemm(&tN, &tT, &d, &K, &n, &one, zp, &d, rb, &K,
-                                  &one, &Yacc[t, 0, 0], &d)
+                            if k512:
+                                gk_sum(zp, rb, ldr, n, d, K, &Yacc[t, 0], Kp)
+                            else:
+                                sgemm(&tN, &tT, &d, &K, &n, &one, zp, &d, rb, &K,
+                                      &one, &Yacc[t, 0], &d)
                             acc[t, 0] += kms
                             acc[t, 1] += ens
                             if last:
@@ -424,12 +495,23 @@ def run(const float[:, ::1] P, float[:, ::1] Z, float[:, ::1] R,
                                         while r1 < e and lab[r1] == bb:
                                             r1 = r1 + 1
                                         n = r1 - r0
-                                        sgemm(&tN, &tT, &d, &K, &n, &one, <float*> &P[r0, 0], &d,
-                                              rb + <size_t> (r0 - s) * K, &K, &one,
-                                              &Tacc[t, bb, 0, 0], &d)
+                                        if k512:
+                                            gk_sum(&P[r0, 0], rb + <size_t> (r0 - s) * ldr, ldr,
+                                                   n, d, K, &Tacc[t, bb, 0], Kp)
+                                        else:
+                                            sgemm(&tN, &tT, &d, &K, &n, &one, <float*> &P[r0, 0], &d,
+                                                  rb + <size_t> (r0 - s) * K, &K, &one,
+                                                  &Tacc[t, bb, 0], &d)
                                         r0 = r1
                                 if h16:
                                     memcpy(&Rh[s, 0], hb, <size_t> (e - s) * K * sizeof(unsigned short))
+                                elif ldr != K:
+                                    if stream:
+                                        stream_rows(&R[s, 0], rb, e - s, K, ldr)
+                                    else:
+                                        for i in range(e - s):
+                                            memcpy(&R[s + i, 0], rb + <size_t> i * ldr,
+                                                   <size_t> K * sizeof(float))
                                 elif stream:
                                     stream_copy(&R[s, 0], rb, <size_t> (e - s) * K)
                                 else:
@@ -449,13 +531,13 @@ def run(const float[:, ::1] P, float[:, ::1] Z, float[:, ::1] R,
                                     if rng[i, 0] <= b and b <= rng[i, 1]:
                                         for k in range(K):
                                             for j in range(d):
-                                                W[b, k, j] += Tacc[i, b, k, j]
+                                                W[b, k, j] += Tacc[i, b, k * ya + j * yb]
                         for k in prange(K, schedule='static'):
                             norm = 0
                             for j in range(d):
                                 tot = 0
                                 for i in range(T):
-                                    tot = tot + Yacc[i, k, j]
+                                    tot = tot + Yacc[i, k * ya + j * yb]
                                 tot = Ysum[k, j] + tot - Yblk[q, k, j]
                                 Yblk[q, k, j] += tot - Ysum[k, j]
                                 Ysum[k, j] = tot
@@ -464,6 +546,7 @@ def run(const float[:, ::1] P, float[:, ::1] Z, float[:, ::1] R,
                                 norm = <float> 1 / sqrt(norm)
                                 for j in range(d):
                                     Y[k, j] = Ysum[k, j] * norm
+                                    Yt[j, k] = c * Y[k, j]
                     tn = omp_get_wtime(); tm[2] += tn - tl; tl = tn
                     if want:
                         blkobj[q, 0] = 0
@@ -505,6 +588,10 @@ def run(const float[:, ::1] P, float[:, ::1] Z, float[:, ::1] R,
                 for tk in prange(ntasks, schedule='dynamic', num_threads=T):
                     b = task_batch[tk]
                     target = &W[b, 0, 0] if task_part[tk] < 0 else &Tpart[task_part[tk], 0, 0]
+                    if k512:
+                        # into the thread's (idle) transposed accumulator, then to the target
+                        op = &Yacc[threadid(), 0]
+                        memset(op, 0, <size_t> asz * sizeof(float))
                     for sg in range(task_first[tk], task_first[tk + 1]):
                         s = seg_s[sg]
                         n = seg_e[sg] - s
@@ -514,14 +601,23 @@ def run(const float[:, ::1] P, float[:, ::1] Z, float[:, ::1] R,
                             r0 = s
                             while r0 < seg_e[sg]:
                                 m = min(CH, seg_e[sg] - r0)
-                                half_to_float(rb, &Rh[r0, 0], <size_t> m * K)
-                                sgemm(&tN, &tT, &d, &K, &m, &one, <float*> &P[r0, 0], &d, rb, &K,
-                                      &beta, target, &d)
+                                half_rows(rb, ldr, &Rh[r0, 0], m, K)
+                                if k512:
+                                    gk_sum(&P[r0, 0], rb, ldr, m, d, K, op, Kp)
+                                else:
+                                    sgemm(&tN, &tT, &d, &K, &m, &one, <float*> &P[r0, 0], &d, rb, &K,
+                                          &beta, target, &d)
                                 beta = 1
                                 r0 = r0 + m
+                        elif k512:
+                            gk_sum(&P[s, 0], &R[s, 0], K, n, d, K, op, Kp)
                         else:
                             sgemm(&tN, &tT, &d, &K, &n, &one, <float*> &P[s, 0], &d, &R[s, 0], &K,
                                   &beta, target, &d)
+                    if k512:
+                        for k in range(K):
+                            for j in range(d):
+                                target[k * d + j] = op[j * Kp + k]
                 tn = omp_get_wtime(); tm[5] += tn - tl; tl = tn
                 for tk in range(ntasks):
                     if task_part[tk] >= 0:
@@ -566,7 +662,7 @@ def run(const float[:, ::1] P, float[:, ::1] Z, float[:, ::1] R,
                 nch = (e0 - s0 + CH - 1) / CH
                 with parallel(num_threads=T):
                     t = threadid()
-                    memset(&Yacc[t, 0, 0], 0, <size_t> K * d * sizeof(float))
+                    memset(&Yacc[t, 0], 0, <size_t> asz * sizeof(float))
                     zb = &Zbuf[t, 0]
                     rb = &Rbuf[t, 0]
                     for ch in prange(nch, schedule='static'):
@@ -574,10 +670,12 @@ def run(const float[:, ::1] P, float[:, ::1] Z, float[:, ::1] R,
                         e = min(e0, s + CH)
                         memcpy(zb, &P[s, 0], <size_t> (e - s) * d * sizeof(float))
                         if h16:
-                            half_to_float(rb, &Rh[s, 0], <size_t> (e - s) * K)
+                            half_rows(rb, ldr, &Rh[s, 0], e - s, K)
                             rp = rb
+                            lr = ldr
                         else:
                             rp = &R[s, 0]
+                            lr = K
                         r0 = s
                         while r0 < e:
                             bb = lab[r0]
@@ -585,8 +683,12 @@ def run(const float[:, ::1] P, float[:, ::1] Z, float[:, ::1] R,
                             while r1 < e and lab[r1] == bb:
                                 r1 = r1 + 1
                             n = r1 - r0
-                            sgemm(&tN, &tN, &d, &n, &K, &neg1, &W[bb, 0, 0], &d,
-                                  rp + <size_t> (r0 - s) * K, &K, &one, zb + <size_t> (r0 - s) * d, &d)
+                            if k512:
+                                gk_apply(zb + <size_t> (r0 - s) * d, rp + <size_t> (r0 - s) * lr, lr,
+                                         n, d, K, &W[bb, 0, 0], d)
+                            else:
+                                sgemm(&tN, &tN, &d, &n, &K, &neg1, &W[bb, 0, 0], &d,
+                                      rp + <size_t> (r0 - s) * K, &K, &one, zb + <size_t> (r0 - s) * d, &d)
                             r0 = r1
                         if final:
                             for i in range(s, e):
@@ -605,8 +707,11 @@ def run(const float[:, ::1] P, float[:, ::1] Z, float[:, ::1] R,
                             if h16:
                                 float_to_half(&Zh[s, 0], zb, <size_t> n * d)
                                 half_to_float(zb, &Zh[s, 0], <size_t> n * d)
-                            sgemm(&tN, &tT, &d, &K, &n, &one, zb, &d, rp, &K,
-                                  &one, &Yacc[t, 0, 0], &d)
+                            if k512:
+                                gk_sum(zb, rp, lr, n, d, K, &Yacc[t, 0], Kp)
+                            else:
+                                sgemm(&tN, &tT, &d, &K, &n, &one, zb, &d, rp, &K,
+                                      &one, &Yacc[t, 0], &d)
                             if h16:
                                 pass
                             elif stream:
@@ -618,7 +723,7 @@ def run(const float[:, ::1] P, float[:, ::1] Z, float[:, ::1] R,
                             for j in range(d):
                                 tot = 0
                                 for i in range(T):
-                                    tot = tot + Yacc[i, k, j]
+                                    tot = tot + Yacc[i, k * ya + j * yb]
                                 Yblk[q, k, j] = tot
             tn = omp_get_wtime(); tm[7] += tn - tl; tl = tn
             if final:
@@ -635,5 +740,6 @@ def run(const float[:, ::1] P, float[:, ::1] Z, float[:, ::1] R,
                 norm = <float> 1 / sqrt(norm)
                 for j in range(d):
                     Y[k, j] = Ysum[k, j] * norm
+                    Yt[j, k] = c * Y[k, j]
             prev = obj
     return min(it, max_iter), bool(conv)

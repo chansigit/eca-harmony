@@ -18,6 +18,7 @@ test = ["pytest"]
 packages = ["eca_harmony", "eca_harmony.gpu"]
 
 [tool.setuptools.package-data]
+"eca_harmony" = ["*.pyx", "*.pxd", "*.h", "*.inc"]
 "eca_harmony.gpu" = ["*.cu", "*.sh", "*.so"]
 
 [tool.setuptools.exclude-package-data]

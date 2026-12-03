@@ -27,10 +27,10 @@ an RTX 3090 (24 GB).
 | dataset | cells | batches | harmonypy 2.1 | brisc | **eca (CPU)** | **eca (GPU)** | rapids-singlecell 0.18 |
 |---|---|---|---|---|---|---|---|
 | dkd | 39k | 11 | 0.81 s | 173 ms | **43 ms** | **5.9 ms** | 94 ms |
-| gtex_v9 | 208k | 15 | 2.03 s | 554 ms | **192 ms** | **19.6 ms** | 263 ms |
-| hypomap | 384k | 24 | 3.06 s | 560 ms | **214 ms** | **20.5 ms** | 412 ms |
-| immune_cell_atlas | 325k | 12 | 2.53 s | 513 ms | **217 ms** | **22.0 ms** | 352 ms |
-| mouse_pancreas_atlas | 291k | 56 | 3.93 s | 503 ms | **168 ms** | **19.8 ms** | 342 ms |
+| gtex_v9 | 208k | 15 | 2.03 s | 554 ms | **158 ms** | **19.6 ms** | 263 ms |
+| hypomap | 384k | 24 | 3.06 s | 560 ms | **177 ms** | **20.5 ms** | 412 ms |
+| immune_cell_atlas | 325k | 12 | 2.53 s | 513 ms | **153 ms** | **22.0 ms** | 352 ms |
+| mouse_pancreas_atlas | 291k | 56 | 3.93 s | 503 ms | **146 ms** | **19.8 ms** | 342 ms |
 
 ### Real data: peak memory (input not counted)
 
@@ -48,8 +48,8 @@ Host memory for the CPU methods, GPU memory for the GPU methods.
 
 | cells | brisc | **eca (CPU)** | **eca (GPU)** | rapids-singlecell |
 |---|---|---|---|---|
-| 1M | 2.40 s | **0.57 s** | **0.09 s** | 0.77 s |
-| 10M | 22.8 s | **4.6 s** | **0.62 s** | 3.27 s |
+| 1M | 2.40 s | **0.49 s** | **0.09 s** | 0.77 s |
+| 10M | 22.8 s | **4.3 s** | **0.62 s** | 3.27 s |
 | 24M | | | **1.9 s** | |
 | 40M | | | **2.9 s** | |
 
@@ -83,12 +83,15 @@ methods to within seed-to-seed noise. On hypomap, for example, they are about
   mouse_pancreas_atlas it stopped at 10 iterations without converging, with a
   slightly lower purity (0.970 against 0.979 for the others).
 - This card clocks down when warm; GPU times vary by about 10%.
+- The CPU times use the AVX-512 kernels (see "Why it is fast"), which this
+  machine has. With the BLAS instead, the same code takes 6-18% longer here.
 
 ## Install
 
 ```bash
 pip install .                         # CPU part: C++17 compiler, OpenMP, numpy, scipy, Cython>=3
 ECA_HARMONY_MARCH= pip install .      # portable build, not tuned to this CPU
+                                      # (still uses AVX-512 where the CPU has it)
 
 CUDA_HOME=/usr/local/cuda eca_harmony/gpu/build.sh     # GPU part: CUDA toolkit (nvcc, cuBLAS, cuSOLVER)
 ```
@@ -171,6 +174,12 @@ change.
   original Harmony does).
 - **Centroids are updated after every block**, so an iteration needs 2
   clustering passes rather than 4.
+- **Hand-written matrix kernels (CPU).** On x86-64 Linux machines with
+  AVX-512, the three matrix products of the loop use kernels written for these
+  narrow shapes (`gemm512.h`): 1.1-1.5x faster than OpenBLAS on them, 6-18%
+  end to end. The choice is made at run time, so the same build runs
+  everywhere; other machines use the BLAS that SciPy ships, as before.
+  `ECA_HARMONY_KERNELS=blas` turns the kernels off.
 - **GPU**: the whole pipeline (ordering, k-means, clustering, correction) runs
   on the GPU, the matrix products use cuBLAS and the tensor cores, and the
   correction works in chunks to save memory.
@@ -182,6 +191,9 @@ change.
   GPU runs with the same seed differ by about 2e-5 (half) or 1e-7 (float32).
 - **One batch variable only.** To correct for several variables at once use
   rapids-singlecell or the original Harmony.
+- **Results differ in the last digits between machines with and without
+  AVX-512** (about 1e-5 relative in float32): same arithmetic, another order.
+  The kernels were only run on one Intel CPU (i9-10900X).
 - **Not bit-identical to brisc.** The difference is about that of another seed
   (random numbers, initialisation and the carried-over soft assignments
   differ).
