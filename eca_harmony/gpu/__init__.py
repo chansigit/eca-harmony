@@ -1,7 +1,7 @@
 """
 GPU Harmony and PCA: ctypes wrapper around libharmony_gpu.so (see harmony_gpu.cu).
 
-    from harmony_gpu import harmonize_gpu, pca_gpu, warmup
+    from eca_harmony.gpu import harmonize_gpu, pca_gpu, warmup
     warmup()                                  # optional: pay the CUDA start-up cost up front
     pcs = pca_gpu(X_csr, output='cupy')       # or 'torch' / 'numpy'
     Z = harmonize_gpu(pcs, batch_labels)      # stays on the GPU, same array type as the input
@@ -270,7 +270,7 @@ def harmonize_gpu(PCs, batch_labels, *, num_clusters=None, max_iterations=10,
                   num_threads=8, out=None, output=None, device=None,
                   correction_chunk=None, precision='auto', return_info=False):
     """
-    Harmony on the GPU. Same model as `brisc_harmony.harmonize(...,
+    Harmony on the GPU. Same model as brisc's `harmonize(...,
     update_Y_per_block=True)`; defaults are the "fast" settings
     (2 clustering iterations, 10% blocks).
 
@@ -291,7 +291,7 @@ def harmonize_gpu(PCs, batch_labels, *, num_clusters=None, max_iterations=10,
                 else 0.
         tau: discounts `theta` for small batches (0 = off, the default):
              batch b uses `theta * (1 - exp(-(N_b / (num_clusters * tau))**2))`,
-             as in `brisc_harmony.harmonize`.
+             as in `eca_harmony.harmonize`.
         num_threads: CPU threads used for host<->GPU staging copies.
         precision: how the two big working arrays (the normalised PCs and the
                    cells x clusters soft assignments) are stored on the GPU.

@@ -1,9 +1,10 @@
 """
-Standalone NumPy interface to brisc's Harmony implementation.
+NumPy interfaces to the two CPU implementations.
 
-This mirrors the argument handling of `brisc.SingleCell.harmonize()`
-(brisc/single_cell.py), minus the SingleCell/QC/obsm plumbing: it takes a
-matrix of PCs plus per-cell batch labels and returns the Harmony embedding.
+`harmonize` is the public one (kernel: fast.pyx). `brisc_harmonize` is brisc's
+own implementation (kernel: brisc_kernel.pyx) with the argument handling of
+`brisc.SingleCell.harmonize()`; it is kept as the reference for benchmarks and
+tests and is reachable as `eca_harmony._brisc.harmonize`.
 """
 
 from __future__ import annotations
@@ -16,11 +17,11 @@ import numpy as np
 
 from .threadpoolctl import brisc_blas, threadpool_limits
 from .cyutils import NumaBuffer
-from .harmonize import harmony, normalize_rows
+from .brisc_kernel import harmony, normalize_rows
 from .kmeans import kmeans
 from . import fast as _fast
 
-__all__ = ['harmonize', 'harmonize_fast', 'numa_zeros']
+__all__ = ['harmonize', 'brisc_harmonize', 'numa_zeros']
 
 
 def numa_zeros(shape, dtype=np.float64, *, num_threads: int) -> np.ndarray:
@@ -97,8 +98,8 @@ def _factorize(labels: np.ndarray) -> tuple[np.ndarray, int]:
     return np.ascontiguousarray(codes.ravel(), dtype=np.int32), len(uniq)
 
 
-def harmonize_fast(PCs: np.ndarray,
-                   batch_labels: np.ndarray | list,
+def harmonize(PCs: np.ndarray,
+              batch_labels: np.ndarray | list,
                    *,
                    num_clusters: int | None = None,
                    max_iterations: int = 10,
@@ -118,17 +119,19 @@ def harmonize_fast(PCs: np.ndarray,
                    return_info: bool = False,
                    num_threads: int | None = -1):
     """
-    The same Harmony model as `harmonize()`, in a second CPU implementation
+    Harmony (the Harmony2 model, as in brisc) on a matrix of PCs. The same
+    model as brisc's own code (`eca_harmony._brisc.harmonize`), in an
+    implementation
     laid out like the GPU version (see `fast.pyx`): the cells are physically
     reordered once into random blocks sorted by batch, so that every pass
     reads memory sequentially. Arguments and defaults match
-    `harmony_gpu.harmonize_gpu` (2 clustering iterations per Harmony
+    `eca_harmony.gpu.harmonize_gpu` (2 clustering iterations per Harmony
     iteration, 10% blocks, centroids updated after every block, k-means
     initialisation on a sample of 500 cells per cluster).
 
-    The embedding differs from `harmonize()`'s by about as much as a
+    The embedding differs from brisc's by about as much as a
     different seed does. Needs one more (num_cells x num_PCs) float32 array
-    of memory than `harmonize()`. Results are repeatable for a given seed
+    of memory than brisc's. Results are repeatable for a given seed
     and `num_threads`.
 
     precision: 'float32', 'half' or 'auto'. With 'half' the two working
@@ -255,8 +258,8 @@ def harmonize_fast(PCs: np.ndarray,
     return out
 
 
-def harmonize(PCs: np.ndarray,
-              batch_labels: np.ndarray | list,
+def brisc_harmonize(PCs: np.ndarray,
+                    batch_labels: np.ndarray | list,
               *,
               num_clusters: int | None = None,
               max_iterations: int | None = 10,

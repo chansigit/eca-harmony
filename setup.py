@@ -25,11 +25,11 @@ else:
                     '-fvisibility-inlines-hidden', '-Wno-maybe-uninitialized']
     link_args = ['-fopenmp']
 # Target the build machine's CPU by default (AVX2/AVX-512 where available).
-# Set BRISC_HARMONY_MARCH to another flag (e.g. "-march=x86-64-v3"), or to an
+# Set ECA_HARMONY_MARCH to another flag (e.g. "-march=x86-64-v3"), or to an
 # empty string for a portable baseline build, e.g. when building wheels to
 # run on other machines.
-march = os.environ.get('BRISC_HARMONY_MARCH',
-                       '' if windows else '-march=native')
+march = os.environ.get('ECA_HARMONY_MARCH', os.environ.get(
+    'BRISC_HARMONY_MARCH', '' if windows else '-march=native'))
 if march:
     compile_args.append(march)
 
@@ -40,13 +40,13 @@ wide = ['-mprefer-vector-width=512'] if not windows and not mac and \
     platform.machine() in ('x86_64', 'AMD64') else []
 
 extensions = [
-    Extension(f'brisc_harmony.{name}', [f'brisc_harmony/{name}.pyx'],
+    Extension(f'eca_harmony.{name}', [f'eca_harmony/{name}.pyx'],
               include_dirs=[np.get_include()],
               define_macros=[('NPY_NO_DEPRECATED_API',
                               'NPY_1_17_API_VERSION')],
               extra_compile_args=compile_args + (wide if name == 'fast' else []),
               extra_link_args=link_args, language='c++')
-    for name in ('cyutils', 'harmonize', 'kmeans', 'fast')]
+    for name in ('cyutils', 'brisc_kernel', 'kmeans', 'fast')]
 
 setup(ext_modules=cythonize(extensions, compiler_directives={
     'language_level': '3', 'boundscheck': False, 'wraparound': False,

@@ -175,7 +175,7 @@ def harmony(const float[:, ::1] PCs,
             const unsigned num_threads,
             const bint online_Y=False):
 
-    # [brisc_harmony addition] If `online_Y=True`, the centroids `Y` are
+    # [eca_harmony addition] If `online_Y=True`, the centroids `Y` are
     # updated after every block rather than once per clustering iteration.
     # `Y_sum = R.T @ Z` is maintained exactly: each chunk computes
     # `(R_new - R_old).T @ Z_chunk`, and after each block these deltas are added
@@ -628,7 +628,7 @@ def harmony(const float[:, ::1] PCs,
                                         num_clusters
                                     for j in range(num_clusters):
                                         qp[j] = rp[j]
-                            # [brisc_harmony] `ratio` holds the *log* of the
+                            # [eca_harmony] `ratio` holds the *log* of the
                             # ratio, `theta * log((E + 1) / (O + E + 1))`, so
                             # that `R = exp(distances - 2 / sigma + ratio)`
                             # needs one `exp()` and no `pow()`.
@@ -666,7 +666,7 @@ def harmony(const float[:, ::1] PCs,
                             for j in range(num_clusters):
                                 R_sums[chunk_index, j] = \
                                     -R_sums[chunk_index, j]
-                            # [brisc_harmony] Vectorizable rewrite. For each
+                            # [eca_harmony] Vectorizable rewrite. For each
                             # cell, `distances` is overwritten in place with
                             # the unnormalized then normalized `R`, and the
                             # objective terms are accumulated in the same pass:

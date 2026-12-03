@@ -5,18 +5,17 @@ import sys
 import numpy as np
 import pytest
 
-GPU_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'gpu')
-if not os.path.exists(os.path.join(GPU_DIR, 'libharmony_gpu.so')):
-    pytest.skip('gpu/libharmony_gpu.so not built', allow_module_level=True)
-sys.path.insert(0, GPU_DIR)
+import eca_harmony
+if not os.path.exists(os.path.join(os.path.dirname(eca_harmony.__file__), 'gpu', 'libharmony_gpu.so')):
+    pytest.skip('eca_harmony/gpu/libharmony_gpu.so not built', allow_module_level=True)
 try:
-    from harmony_gpu import harmonize_gpu
+    from eca_harmony.gpu import harmonize_gpu
     harmonize_gpu(np.random.default_rng(0).normal(size=(200, 5)).astype(np.float32),
                   np.arange(200) % 2)
 except (OSError, RuntimeError) as e:
     pytest.skip(f'GPU not usable: {e}', allow_module_level=True)
 
-from brisc_harmony import harmonize
+from eca_harmony._brisc import harmonize          # brisc's implementation (reference)
 from test_harmony import make_data, knn_purity
 
 
@@ -119,7 +118,7 @@ def exact_pca(X, k, max_value=None):
 
 @pytest.mark.parametrize('max_value', [None, 10.0])
 def test_pca_matches_exact(max_value):
-    from harmony_gpu import pca_gpu
+    from eca_harmony.gpu import pca_gpu
     X = make_counts()
     ref, w = exact_pca(X, 10, max_value)
     P, info = pca_gpu(X, 10, max_value=max_value, return_info=True)
@@ -133,7 +132,7 @@ def test_pca_matches_exact(max_value):
 
 
 def test_pca_clipping_changes_result_and_chunks_do_not():
-    from harmony_gpu import pca_gpu
+    from eca_harmony.gpu import pca_gpu
     X = make_counts()
     P = pca_gpu(X, 10)
     assert rel(pca_gpu(X, 10, chunk_size=700), P) < 1e-2
@@ -141,7 +140,7 @@ def test_pca_clipping_changes_result_and_chunks_do_not():
 
 
 def test_pca_input_formats():
-    from harmony_gpu import pca_gpu
+    from eca_harmony.gpu import pca_gpu
     X = make_counts(n=1500)
     P = pca_gpu(X, 8)
     assert rel(pca_gpu(X.tocsc(), 8), P) < 1e-5
@@ -164,7 +163,7 @@ def test_pca_input_formats():
 
 def test_cupy_input_output():
     cp = pytest.importorskip('cupy')
-    from harmony_gpu import pca_gpu
+    from eca_harmony.gpu import pca_gpu
     PCs, batch, _ = make_data()
     ref = harmonize_gpu(PCs, batch)
     codes = np.unique(batch, return_inverse=True)[1]  # device label arrays must be numeric
@@ -182,7 +181,7 @@ def test_cupy_input_output():
 
 def test_torch_input_output():
     torch = pytest.importorskip('torch')
-    from harmony_gpu import pca_gpu
+    from eca_harmony.gpu import pca_gpu
     PCs, batch, _ = make_data()
     ref = harmonize_gpu(PCs, batch)
     Z = harmonize_gpu(torch.from_numpy(PCs), batch)  # CPU tensor in, CPU tensor out
@@ -198,7 +197,7 @@ def test_torch_input_output():
 
 
 def test_warmup_and_free():
-    from harmony_gpu import warmup, free_gpu_memory
+    from eca_harmony.gpu import warmup, free_gpu_memory
     PCs, batch, _ = make_data()
     ref = harmonize_gpu(PCs, batch)
     free_gpu_memory()
@@ -253,7 +252,7 @@ def test_gpu_correction_chunks():
 
 def test_gpu_precision_and_io_paths():
     # float32 / half storage x every input-output route give the same result
-    from harmony_gpu import half_precision_supported
+    from eca_harmony.gpu import half_precision_supported
     PCs, batch, celltype = make_data(seed=7)
     codes = np.unique(batch, return_inverse=True)[1]
     ref, info = harmonize_gpu(PCs, batch, seed=2, precision='float32', return_info=True)
@@ -297,7 +296,7 @@ def test_gpu_precision_and_io_paths():
 
 
 def test_gpu_small_sigma_does_not_underflow():
-    from harmony_gpu import half_precision_supported
+    from eca_harmony.gpu import half_precision_supported
     from test_harmony import _far_from_centroids
     PCs, batch = _far_from_centroids()
     for precision in ['float32'] + (['half'] if half_precision_supported() else []):

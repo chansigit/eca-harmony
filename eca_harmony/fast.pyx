@@ -1,7 +1,7 @@
 # cython: language_level=3, boundscheck=False, wraparound=False, cdivision=True, initializedcheck=False
 """
 A second CPU implementation of the same Harmony model, laid out like the GPU
-version (gpu/harmony_gpu.cu) rather than like brisc:
+version (gpu/harmony_gpu.cu) rather than like brisc (brisc_kernel.pyx):
 
 - The cells are physically reordered once into "block order": a random
   permutation cut into blocks, each block sorted by batch. `P` (raw PCs), `Z`

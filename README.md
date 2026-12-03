@@ -2,403 +2,185 @@
 
 为 ECA 项目定制的快速 Harmony 算法，借鉴了 brisc 等其他项目。
 
-Fast [Harmony](https://github.com/immunogenomics/harmony) batch correction
-(the Harmony2 model) on a matrix of principal components, in three
-implementations:
+输入是算好的 PC 矩阵和每个细胞的批次标签，输出是校正后的同形状矩阵。模型是
+Harmony2（与 [brisc](https://github.com/briscverse/brisc)、harmonypy 2.x 相同），
+提供 CPU 和 GPU 两个实现。
 
-- `brisc_harmony.harmonize`: the Harmony code of
-  [brisc](https://github.com/briscverse/brisc) (MIT license, © Michael Wainberg
-  and Keon Arbabi) as a standalone function. The upstream commit is recorded
-  in `UPSTREAM_COMMIT`.
-- `brisc_harmony.harmonize_fast`: a second CPU implementation with a
-  sequential memory layout.
-- `gpu/harmony_gpu.py`: a CUDA implementation taking NumPy, CuPy or PyTorch
-  arrays.
+```python
+from eca_harmony import harmonize                  # CPU
+Z = harmonize(PCs, batch_labels)
 
-The Python package is still called `brisc_harmony`.
+from eca_harmony.gpu import harmonize_gpu          # GPU（CUDA）
+Z = harmonize_gpu(PCs, batch_labels)               # NumPy / CuPy / PyTorch 均可
+```
 
-## Results at a glance
+## 性能
 
-All numbers are for the Harmony step alone, on 50 precomputed PCs with 100
-clusters and every method's default settings (`theta=2`, `sigma=0.1`, ridge
-penalty `lambda = 0.2 * E[batch, cluster]` as in Harmony2, convergence at a
-1% change of the objective, at most 10 iterations). Every run converged, in 3
-to 5 iterations, except where noted. Machine: i9-10900X (10 cores), RTX 3090
-(24 GB). Time is the best of the calls after the first one in a process, one
-process per run, never two at once.
+只计 Harmony 这一步：50 个 PC、100 个簇、各方法的默认参数，全部跑到收敛（3–5
+轮）。机器是 i9-10900X（10 核）加 RTX 3090（24 GB）。
 
-Five real datasets (PCs, batch and cell-type labels from the datasets
-themselves):
+### 真实数据：时间
 
-| dataset | cells | batches | harmonypy 2.1.0 | `harmonize` (brisc) | `harmonize_fast` | GPU | rapids-singlecell 0.18.1 |
+| 数据集 | 细胞数 | 批次 | harmonypy 2.1 | brisc | **eca（CPU）** | **eca（GPU）** | rapids-singlecell 0.18 |
 |---|---|---|---|---|---|---|---|
-| dkd | 39k | 11 | 0.81 s | 173 ms | 43 ms | 5.9 ms | 94 ms |
-| gtex_v9 | 208k | 15 | 2.03 s | 554 ms | 192 ms | 19.6 ms | 263 ms |
-| hypomap | 384k | 24 | 3.06 s | 560 ms | 214 ms | 20.5 ms | 412 ms |
-| immune_cell_atlas | 325k | 12 | 2.53 s | 513 ms | 217 ms | 22.0 ms | 352 ms |
-| mouse_pancreas_atlas | 291k | 56 | 3.93 s (not converged) | 503 ms | 168 ms | 19.8 ms | 342 ms |
+| dkd | 3.9 万 | 11 | 0.81 s | 173 ms | **43 ms** | **5.9 ms** | 94 ms |
+| gtex_v9 | 20.8 万 | 15 | 2.03 s | 554 ms | **192 ms** | **19.6 ms** | 263 ms |
+| hypomap | 38.4 万 | 24 | 3.06 s | 560 ms | **214 ms** | **20.5 ms** | 412 ms |
+| immune_cell_atlas | 32.5 万 | 12 | 2.53 s | 513 ms | **217 ms** | **22.0 ms** | 352 ms |
+| mouse_pancreas_atlas | 29.1 万 | 56 | 3.93 s | 503 ms | **168 ms** | **19.8 ms** | 342 ms |
 
-Peak memory beyond the input array, same runs (host memory for the CPU
-methods, GPU memory for the GPU methods, which take and return CuPy arrays):
+### 真实数据：内存峰值（不含输入）
 
-| dataset | input | `harmonize` (brisc) | `harmonize_fast` | GPU | rapids-singlecell |
+CPU 方法是主机内存，GPU 方法是显存。
+
+| 数据集 | 输入 | brisc | **eca（CPU）** | **eca（GPU）** | rapids-singlecell |
 |---|---|---|---|---|---|
-| dkd | 7 MiB | 47 MiB | 55 MiB | 72 MiB | 68 MiB |
-| gtex_v9 | 40 MiB | 184 MiB | 176 MiB | 286 MiB | 298 MiB |
-| hypomap | 73 MiB | 311 MiB | 298 MiB | 516 MiB | 684 MiB |
-| immune_cell_atlas | 62 MiB | 269 MiB | 255 MiB | 438 MiB | 460 MiB |
-| mouse_pancreas_atlas | 55 MiB | 245 MiB | 241 MiB | 400 MiB | 388 MiB |
+| dkd | 7 MiB | 47 MiB | **55 MiB** | **72 MiB** | 68 MiB |
+| gtex_v9 | 40 MiB | 184 MiB | **176 MiB** | **286 MiB** | 298 MiB |
+| hypomap | 73 MiB | 311 MiB | **298 MiB** | **516 MiB** | 684 MiB |
+| immune_cell_atlas | 62 MiB | 269 MiB | **255 MiB** | **438 MiB** | 460 MiB |
+| mouse_pancreas_atlas | 55 MiB | 245 MiB | **241 MiB** | **400 MiB** | 388 MiB |
 
-Integration quality is the same for all of them within seed-to-seed noise
-(batch mixing, cell-type purity and macro-averaged purity of the 30 nearest
-neighbours on 30,000 sampled cells; hypomap, for example: 0.113 / 0.982 /
-0.830). The exception is harmonypy on mouse_pancreas_atlas, which stopped at
-10 iterations with a lower purity (0.970 against 0.979). harmonypy was run
-once per dataset; its memory was not measured.
+### 大规模（合成数据）
 
-Larger inputs are synthetic: the hypomap PCs resampled with noise and extra
-batch shifts, 480 batches. They show speed and memory, not integration
-quality on a real atlas of that size.
-
-| cells | `harmonize` (brisc) | `harmonize_fast` | GPU | rapids-singlecell |
+| 细胞数 | brisc | **eca（CPU）** | **eca（GPU）** | rapids-singlecell |
 |---|---|---|---|---|
-| 1M | 2.40 s | 0.57 s | 0.09 s | 0.77 s |
-| 10M | 22.8 s | 4.6 s | 0.62 s | 3.27 s |
-| 16M | | | | 5.41 s |
-| 24M | | | 1.9 s | |
-| 32M | | | 2.5 s | |
-| 40M | | | 2.9 s | |
+| 100 万 | 2.40 s | **0.57 s** | **0.09 s** | 0.77 s |
+| 1000 万 | 22.8 s | **4.6 s** | **0.62 s** | 3.27 s |
+| 2400 万 | | | **1.9 s** | |
+| 4000 万 | | | **2.9 s** | |
 
-GPU memory of the library itself is about 340 bytes per cell (plus a fixed
-1.2 GB of scratch above 2M cells); 40M cells corrected in place use 24.4 of
-the card's 24.6 GB. The 24M-40M figures are first calls, including
-allocation; rapids-singlecell was not tried beyond 16M. The first GPU call in
-a process takes about 0.24 s more (CUDA start-up).
+单卡 24 GB 最多跑到 4000 万细胞（在 GPU 上原地校正，显存用到 24.4 GB）。
 
-`harmonize_fast` and the GPU version store their two working arrays in half
-precision by default, where the hardware supports it; see below for what
-that changes (the result moves by 0.02-0.2%, against 1.3-5.9% between two
-seeds).
+### 整合质量
 
-Synced with upstream through 6e43e6a (2026-12-02): the soft assignments are
-computed relative to each cell's largest exponent, so that a row can no longer
-underflow to all zeros (NaN output) when `sigma` is small, here in all three
-implementations; `kmeans.pyx` is upstream's current file (k-means|| fixes for
-duplicate cells and large inputs); negative seeds are accepted.
+各方法的批次混合度、细胞类型纯度、宏平均纯度在种子波动范围内一致。以 hypomap
+为例，三项分别约为 0.113 / 0.982 / 0.830。
 
-`harmonize` is a multithreaded Cython/OpenMP implementation of Harmony2, with
-a k-means initialization. It takes a NumPy PC matrix and batch labels. It does
-not need brisc's `SingleCell`, polars, h5py or any other brisc dependency.
+### 这些数字怎么来的
 
-## Install
+- 时间取同一进程内首次调用之后的最快一次；每次运行单独一个进程，不并行。GPU 首次
+  调用另需约 0.24 秒做 CUDA 初始化。
+- GPU 方法用 CuPy 数组进出（rapids-singlecell 只接受 GPU 数组），不含主机与 GPU
+  之间的传输。
+- "brisc" 指本仓库内保留的 brisc 实现（`eca_harmony._brisc`，20 线程），不是通过
+  brisc 包的 `SingleCell` 接口调用。
+- 真实数据的 PC、批次和细胞类型标签都来自数据集本身。指标是在 3 万个抽样细胞上
+  算的 30 近邻指标，不是 scIB 那样的标准基准。
+- 100 万以上是把 hypomap 的 PC 加噪声和批次偏移扩增出来的（480 个批次），只能说明
+  速度和内存，不能说明大图谱上的整合质量。2400 万和 4000 万是首次调用的时间。
+- harmonypy 每个数据集只跑了一次，没有测内存；它在 mouse_pancreas_atlas 上跑满
+  10 轮未收敛，纯度略低（0.970，其余方法 0.979）。
+- 这块显卡热了会降频，GPU 时间有约 10% 的波动。
+
+## 安装
 
 ```bash
-pip install .                    # or: python setup.py build_ext --inplace
-BRISC_HARMONY_MARCH= pip install .   # portable build, not tuned to this CPU
+pip install .                         # CPU 部分：需要 C++17 编译器、OpenMP、numpy、scipy、Cython>=3
+ECA_HARMONY_MARCH= pip install .      # 不针对本机 CPU 优化的可移植构建
+
+CUDA_HOME=/usr/local/cuda eca_harmony/gpu/build.sh     # GPU 部分：需要 CUDA 工具链（nvcc、cuBLAS、cuSOLVER）
 ```
 
-Requires a C++17 compiler with OpenMP, plus `numpy`, `scipy` and `Cython>=3`.
-On macOS, install `libomp` and set `OMP_PREFIX` if it isn't in `/opt/homebrew/opt/libomp`.
+GPU 部分运行时只依赖 NumPy；传入或要求返回 CuPy / PyTorch 数组时才需要它们。
 
-## Usage
+## 用法
+
+### CPU
 
 ```python
-from brisc_harmony import harmonize
-Z = harmonize(pcs, batch_labels)          # (n_cells, n_pcs) float32
-adata.obsm['X_harmony'] = harmonize(adata.obsm['X_pca'], adata.obs['batch'])
+from eca_harmony import harmonize
+
+Z = harmonize(PCs, batch_labels)                           # (细胞数, PC 数) float32
+Z, info = harmonize(PCs, batch_labels, return_info=True)   # info 里有迭代轮数、是否收敛、各阶段耗时
 ```
 
-Its parameters and defaults match `brisc.SingleCell.harmonize()`: `theta=2`,
-`sigma=0.1`, `alpha=0.2`, `max_iterations=10`, `max_clustering_iterations=4`,
-`block_proportion=0.05`, `num_clusters=clip(n/30, 1, 100)`, and so on. See the docstring.
-
-## Addition not in brisc
-
-`harmonize(..., update_Y_per_block=True)` updates the centroids after every
-block of cells instead of once per clustering iteration. It keeps `R.T @ Z`
-exact by adding each chunk's `(R_new - R_old).T @ Z`, so it introduces no
-approximation. It is off by default, and the default path matches brisc.
-
-## Faster settings
-
-Measured on five real atlases (39k to 384k cells, 11 to 56 batches), these
-settings ran about 2x faster than the brisc defaults. Batch mixing and
-cell-type purity stayed within seed-to-seed noise:
+### GPU
 
 ```python
-Z = harmonize(pcs, batch_labels,
-              update_Y_per_block=True, max_clustering_iterations=2,
-              block_proportion=0.1,
-              num_threads=<number of physical cores>)
+from eca_harmony.gpu import harmonize_gpu, warmup
+
+warmup()                                   # 可选：把 CUDA 启动开销提前付掉
+Z = harmonize_gpu(PCs, batch_labels)       # 输入什么类型就返回什么类型
+
+import cupy as cp
+X = cp.asarray(PCs)
+harmonize_gpu(X, batch_labels, out=X)      # 在 GPU 上原地校正，最省显存
 ```
 
-The defaults are unchanged and match brisc.
+输入在 GPU 上时不经过主机内存。输出在 GPU 上时函数不等计算结束就返回（和 CuPy /
+PyTorch 的操作一样），自己计时要先同步。
 
-## A faster CPU implementation (`harmonize_fast`)
+### 主要参数
 
-```python
-from brisc_harmony import harmonize_fast
-Z = harmonize_fast(PCs, batch_labels)          # same arguments as harmonize_gpu
-```
+两个函数的参数和默认值一致。
 
-`harmonize()` is brisc's code. `harmonize_fast()` (`brisc_harmony/fast.pyx`)
-is a second implementation of the same model with the data layout of the GPU
-version: the cells are physically reordered once into random blocks, each
-sorted by batch, so every pass reads memory in order instead of fetching one
-random row per cell; a block's diversity penalty is computed once per block
-rather than once per 256 cells for every batch; the soft assignments are only
-stored on the last clustering pass of an iteration, and the sums the
-correction needs are taken in that same pass; k-means runs on a sample of 500
-cells per cluster. Defaults are the "faster settings" below.
-
-i9-10900X (10 cores), best of several runs:
-
-| dataset | cells | `harmonize` | `harmonize`, faster settings | `harmonize_fast` |
-|---|---|---|---|---|
-| dkd | 39k | 197 ms | 93 ms | 39 ms |
-| gtex_v9 | 208k | 504 ms | 316 ms | 181 ms |
-| hypomap | 384k | 510 ms | 344 ms | 194 ms |
-| immune_cell_atlas | 325k | 460 ms | 308 ms | 207 ms |
-| mouse_pancreas_atlas | 291k | 614 ms | 408 ms | 157 ms |
-| synthetic, 480 batches | 1M | 2.40 s | 1.57 s | 0.57 s |
-| synthetic, 480 batches | 10M | 22.8 s | 14.8 s | 4.55 s |
-
-Batch mixing and cell-type purity are the same within seed noise. The
-embedding differs from `harmonize()`'s by about as much as another seed's.
-It needs one more copy of the PCs in memory than `harmonize()`, and its
-results are repeatable for a given seed and thread count (not across thread
-counts, unlike `harmonize()`). Per cell and pass, one thread now spends its
-time almost entirely in the two matrix products and the `exp()`.
-
-`precision='half'` (the default `'auto'` picks it where the CPU has F16C, i.e.
-any x86-64 with AVX2) stores the normalised PCs and the soft assignments as
-float16 and converts them a chunk at a time, in cache; the arithmetic, the
-input and the output stay float32. Same speed as `'float32'` (within 3% on the
-five datasets, 4.73 s against 4.78 s at 10M cells), 300 bytes per cell less
-memory at 50 PCs and 100 clusters, and a result that differs by ~1e-4
-relative.
-
-One process per run on the real datasets, input excluded from the memory
-figures (peak resident memory for the CPU runs; for the GPU runs, peak device
-memory with CuPy arrays in and out):
-
-| dataset | cells | `harmonize` | `harmonize_fast`, half | GPU, half | rapids-singlecell 0.18.1 |
-|---|---|---|---|---|---|
-| dkd | 39k | 173 ms, 47 MiB | 43 ms, 55 MiB | 5.9 ms, 72 MiB | 94 ms, 68 MiB |
-| gtex_v9 | 208k | 554 ms, 184 MiB | 192 ms, 176 MiB | 19.6 ms, 286 MiB | 263 ms, 298 MiB |
-| hypomap | 384k | 560 ms, 311 MiB | 214 ms, 298 MiB | 20.5 ms, 516 MiB | 412 ms, 684 MiB |
-| immune_cell_atlas | 325k | 513 ms, 269 MiB | 217 ms, 255 MiB | 22.0 ms, 438 MiB | 352 ms, 460 MiB |
-| mouse_pancreas_atlas | 291k | 503 ms, 245 MiB | 168 ms, 241 MiB | 19.8 ms, 400 MiB | 342 ms, 388 MiB |
-
-Times are the best of the calls after the first; the first call of a process
-takes about 0.24 s more on the GPU (CUDA start-up; 0.3-0.7 s for
-rapids-singlecell). At this size the GPU version uses its faster mode with
-600 bytes per cell of scratch.
-
-Integer batch labels are now turned into codes by counting instead of sorting
-(both functions): 10M labels took 2.5 s of `np.unique`, now 0.06 s.
-
-## What was extracted
-
-| file | origin |
-|---|---|
-| `brisc_harmony/harmonize.pyx` | `brisc/harmonize.pyx` without `label_transfer()` |
-| `brisc_harmony/kmeans.pyx` | `brisc/kmeans.pyx`, unchanged (centroid initialization) |
-| `brisc_harmony/cyutils.pxd` | `brisc/cyutils.pxd`, unchanged (NUMA allocators, BLAS and RNG helpers) |
-| `brisc_harmony/cyutils.pyx` | `NumaBuffer` only, from `brisc/cyutils.pyx` |
-| `brisc_harmony/threadpoolctl.py` | `brisc/threadpoolctl.py`, unchanged |
-| `brisc_harmony/api.py` | the NumPy-level part of `SingleCell.harmonize()` from `brisc/single_cell.py` |
-
-`setup.py` is a simpler version of brisc's. brisc builds x86-64-v2, v3 and v4
-variants and picks one at runtime. This setup does a single build with
-`-march=native`, so the compiled module is tuned to the machine that built it.
-
-## GPU version (`gpu/`)
-
-A separate CUDA C++ implementation of the same model (per-block centroid
-updates, 2 clustering iterations, 10% blocks), with everything on the GPU:
-k-means initialisation, clustering, ridge correction. It is not part of the
-`brisc_harmony` package and only needs NumPy at run time (plus SciPy for
-`pca_gpu`, and CuPy / PyTorch only if you pass or ask for their arrays).
-
-```sh
-CUDA_HOME=/usr/local/cuda-12.8 gpu/build.sh     # needs nvcc, cuBLAS, cuSOLVER
-```
-
-```python
-import sys; sys.path.insert(0, 'gpu')
-from harmony_gpu import harmonize_gpu, pca_gpu, warmup
-
-warmup(background=True)                     # optional, see "Start-up cost"
-Z = harmonize_gpu(pcs, batch_labels)        # NumPy in, NumPy out
-
-# PCA and Harmony without leaving the GPU
-pcs = pca_gpu(X_csr, 50, output='cupy')     # or output='torch'
-Z = harmonize_gpu(pcs, batch_labels)        # CuPy in -> CuPy out
-```
-
-### Arrays on the GPU
-
-`harmonize_gpu` accepts NumPy arrays, CuPy arrays and PyTorch tensors (CPU or
-CUDA) and returns the same kind; `output='numpy' | 'cupy' | 'torch'` or a
-preallocated `out=` (which may be the input, for in-place correction) override
-that. CuPy arrays and CUDA tensors are read and written where they are, which
-removes the host transfer: 41 -> 30 ms on hypomap, 8 -> 6 ms on dkd. Float64 or
-non-contiguous inputs are converted to float32 first. Batch labels may be on
-the GPU too (numeric); they are copied to the host, which is negligible. With a
-GPU output the call returns as soon as the work is queued on CUDA's default
-stream, like CuPy and PyTorch operations do.
-
-### PCA (`pca_gpu`)
-
-PCA of a sparse cells x genes matrix (typically log-normalised counts of the
-highly variable genes) with every gene scaled to zero mean and unit variance,
-as brisc's `pca()` and scanpy's `scale` + `pca` do. The method is exact
-(covariance matrix + eigendecomposition) rather than iterative, and chunked
-over cells: a chunk of cells is expanded to a dense scaled matrix on the GPU,
-added to the genes x genes Gram matrix, and discarded; a second sweep projects
-the cells. GPU memory is O(non-zeros + chunk x genes + genes^2).
-
-| dataset | cells x genes | brisc `pca()` (16 threads) | `pca_gpu` |
-|---|---|---|---|
-| dkd | 39k x 2000 | 375 ms | 67 ms |
-| gtex_v9 | 209k x 2000 | 1049 ms | 156 ms |
-| hypomap | 385k x 2000 | 3337 ms | 240 ms |
-| immune_cell_atlas | 330k x 2000 | 2715 ms | 177 ms |
-| mouse_pancreas_atlas | 302k x 2000 | 2515 ms | 177 ms |
-
-The scores agree with brisc's (IRLBA) to a per-PC correlation of 0.9997 or
-better, and with a float64 reference to about 1e-4.
-
-`max_value=10` clips the scaled values to [-10, 10] before the PCA, like
-`scanpy.pp.scale(max_value=10)` and Seurat's `ScaleData`. brisc cannot do this
-(it never forms the scaled matrix); here it costs nothing. The default is no
-clipping, as in brisc. Clipping is not a small change: on the five datasets it
-removes 15-42% of the total variance and moves the PCs by 17-30%. After Harmony
-it improved cell-type purity on three datasets (by up to 0.02) and lowered it
-on two (macro purity by up to 0.02), and batch mixing was slightly lower on
-four of five, so there is no clear winner.
-
-Limits: the CSR arrays are kept on the GPU (8 bytes per non-zero) and staged
-through pinned host memory of the same size, so very large matrices need a
-streaming variant that does not exist yet. Cost grows with genes^2 (Gram) and
-genes^3 (eigendecomposition); it is meant for a few thousand genes.
-
-### Start-up cost
-
-The first call in a process pays for CUDA start-up (about 0.3 s) and the first
-call on a larger dataset than before allocates buffers. `warmup()` does the
-former up front; `warmup(num_cells, num_PCs, num_batches)` also allocates, and
-`background=True` does it in a thread while you load data. First call on
-hypomap: 311 ms without, 61 ms after `warmup()`, 42 ms (steady state) after
-`warmup(num_cells, ...)`.
-
-### Harmony timings
-
-Measured on an RTX 3090 (PCIe 3), NumPy array in, NumPy array out, best of 9,
-against official brisc 0.2.6 with 16 threads on an i9-10900X:
-
-| dataset | cells | brisc | GPU |
-|---|---|---|---|
-| dkd | 39k | 151 ms | 8 ms |
-| gtex_v9 | 208k | 504 ms | 30 ms |
-| hypomap | 384k | 577 ms | 43 ms |
-| immune_cell_atlas | 325k | 477 ms | 36 ms |
-| mouse_pancreas_atlas | 291k | 677 ms | 35 ms |
-| hypomap x3 + noise | 1.15M | 1872 ms | 114 ms |
-
-Batch mixing and cell-type purity stay inside brisc's seed-to-seed range on
-the five real datasets. The embedding itself differs from brisc's by about as
-much as a different seed does (the random numbers and the k-means
-initialisation are not the same).
-
-#### Millions of cells, and rapids-singlecell
-
-RTX 3090 (24 GB), arrays on the GPU in and out (CuPy), best of several runs.
-The 1M-16M data are the hypomap PCs resampled with noise and extra batch
-shifts (480 batches); they are not a real atlas of that size.
-rapids-singlecell is 0.18.1, `harmonize()` with its defaults (Harmony2,
-4 clustering iterations, 5% blocks); "same settings" runs this library with
-`max_clustering_iterations=4, block_proportion=0.05`.
-
-| dataset | cells | GPU (defaults) | GPU (same settings) | rapids-singlecell |
-|---|---|---|---|---|
-| dkd | 39k | 7 ms | 12 ms | 88 ms |
-| gtex_v9 | 208k | 25 ms | 43 ms | 283 ms |
-| hypomap | 384k | 26 ms | 42 ms | 404 ms |
-| immune_cell_atlas | 325k | 28 ms | 38 ms | 347 ms |
-| mouse_pancreas_atlas | 291k | 23 ms | 37 ms | 333 ms |
-| synthetic | 1M | 0.11 s | 0.15 s | 0.77 s |
-| synthetic | 5M | 0.38 s | 0.62 s | 1.84 s |
-| synthetic | 10M | 0.78 s | 1.23 s | 3.27 s |
-| synthetic | 16M | 1.39 s | 2.20 s | 5.41 s |
-
-Batch mixing and cell-type purity agree between the three to within seed
-noise. Timings on this card vary by about 10% from run to run (it clocks down
-when warm). The table was measured with float32 storage, before the
-half-precision option below existed.
-
-#### Half-precision storage (`precision=`)
-
-The two big working arrays, the normalised PCs and the cells x clusters soft
-assignments, can be kept as float16. The matrix products then run on the
-tensor cores (accumulating in float32); the input, the corrections and the
-output stay float32. `precision='auto'` (the default) uses it where
-`half_precision_supported()` says the GPU can (compute capability >= 7.0 and a
-cuBLAS that accepts the products), else float32; `'half'` / `'float32'` force
-one. bfloat16 was measured too: the same speed as float16 on this card, with
-three bits less mantissa, so it is not used.
-
-| 10M cells, arrays on the GPU | float32 | half |
+| 参数 | 默认 | 含义 |
 |---|---|---|
-| time, scratch for all cells | 0.80 s | 0.62 s |
-| time, `correction_chunk=2**21` | 0.85 s | 0.68 s |
-| library memory, `correction_chunk=2**21` | 758 B/cell | 458 B/cell |
-| batch mixing / purity / macro purity | 0.4411 / 0.9807 / 0.8117 | 0.4411 / 0.9807 / 0.8117 |
+| `theta` | 2 | 多样性惩罚的权重，越大批次混合越强 |
+| `sigma` | 0.1 | 软聚类的带宽 |
+| `alpha` | 0.2 | 岭惩罚的系数：`lambda = alpha × E[批次, 簇]`（Harmony2 的动态 lambda） |
+| `tau` | 0 | 大于 0 时对小批次的 `theta` 打折 |
+| `num_clusters` | `min(100, 细胞数/30)` | 簇数 |
+| `max_iterations` | 10 | Harmony 最大轮数 |
+| `tolerance` | 0.01 | 目标函数相对变化小于它即收敛 |
+| `max_clustering_iterations` | 2 | 每轮 Harmony 内的聚类遍数 |
+| `block_proportion` | 0.1 | 每次更新的细胞比例 |
+| `precision` | `'auto'` | `'half'` / `'float32'` / `'auto'`，见下 |
+| `seed` | 0 | 随机种子 |
 
-On the five real datasets the three metrics are unchanged to the fourth
-decimal (5 seeds each) and the embedding moves by 0.03-0.1%, against 1.4-6.7%
-between two seeds. Largest runs on the 24 GB card (synthetic data, 480
-batches, first call, including allocation):
+## 半精度存储
 
-| cells | float32 | half |
+两个最大的中间数组（归一化后的 PC、"细胞 × 簇"的软分配矩阵）默认用 float16 存。
+输入、校正量和输出始终是 float32，运算也在 float32 里累加。
+
+| | CPU | GPU |
 |---|---|---|
-| 24M, corrected in place on the GPU | 2.3 s | 1.9 s |
-| 32M, in place | out of memory | 2.5 s |
-| 40M, in place | out of memory | 2.9 s (24.4 of 24.6 GB in use) |
-| 24M, NumPy in and out | 3.9 s | 3.5 s |
-| 32M, NumPy in and out | out of memory | 4.3 s |
-| 40M, NumPy in and out | out of memory | 5.4 s |
+| 速度 | 与单精度持平（±3%） | 快约 18% |
+| 内存 | 每细胞省 300 字节 | 每细胞 340 字节（单精度 640） |
+| 需要 | F16C 指令（有 AVX2 的 x86-64 都有） | 张量核心（RTX 20 系及以后） |
 
-Things to know:
+`precision='auto'` 在硬件支持时用半精度，否则自动退回单精度。结果与单精度相差
+0.02%–0.2%，而换一个种子的差别是 1.3%–5.9%；整合指标不变。
 
-- Buffers are kept between calls; `free_gpu_memory()` releases them. Only one
-  call runs at a time (the library has global state), and one GPU at a time:
-  `device=` selects it, switching devices frees the buffers. Other devices
-  than 0 are untested.
-- If CuPy or PyTorch wheels have already loaded their own CUDA libraries, the
-  wrapper loads the rest of that same set before the library, so that cuBLAS
-  and cuSOLVER do not come from two different CUDA releases.
-- GPU memory at 50 PCs and 100 clusters: about 340 bytes per cell with
-  half-precision storage, 640 with float32 (200 more with NumPy input), plus
-  the caller's own arrays. When there is room for another 600 bytes per cell
-  the correction step uses it and is 10-15% faster; otherwise it works in
-  chunks of 2**21 cells (`correction_chunk=` forces a chunk size).
-- With half-precision storage two runs with the same seed differ by ~2e-5
-  relative (float32: ~1e-7).
-- After the first Harmony iteration the soft cluster assignments are carried
-  over to the next one (as in the original Harmony) instead of being
-  recomputed from the centroids (as in brisc). Same metrics, one pass over
-  the cells x clusters matrix less per iteration.
-- Large NumPy result arrays are allocated without transparent huge pages:
-  with them, the first write could stall for tens of seconds while the
-  kernel compacted memory.
-- k-means runs on a random sample of 500 cells per cluster by default
-  (`kmeans_sample=0` uses all cells).
-- `tau` (discounting `theta` for small batches) works as in the CPU version;
-  `early_stopping` and the non-per-block centroid update are not
-  implemented. Results are repeatable only to ~1e-4 between runs (floating
-  point atomics).
-- With NumPy input and output about a third of the time is the PCIe transfer
-  of the PCs and the result (none with GPU arrays). `half_transfer=True` sends
-  both as float16, which saves a few percent but is not exact.
+## 为什么快
+
+- **顺序访问内存**：细胞被物理重排成随机块，块内按批次排序，每一遍都按顺序读写，
+  而不是每个细胞随机取一行。
+- **去掉重复计算**：多样性惩罚每块算一次；软分配矩阵只在每轮最后一遍聚类时保存，
+  校正需要的累加在同一遍里完成；每轮沿用上一轮的软分配（原版 Harmony 的做法）。
+- **每块更新一次质心**：每轮只需 2 遍聚类，而不是 4 遍。
+- **GPU**：整个流程（排序、k-means、聚类、校正）都在 GPU 上，矩阵乘法用 cuBLAS 和
+  张量核心，校正按块处理以节省显存。
+
+## 注意事项
+
+- **可复现性**：CPU 版对固定的种子和线程数结果完全相同，换线程数会有微小差别。
+  GPU 版同一种子两次运行相差约 2e-5（半精度）或 1e-7（单精度）。
+- **只支持一个批次变量**。需要同时校正多个变量时请用 rapids-singlecell 或原版
+  Harmony。
+- **与 brisc 的结果不逐位相同**，差别和换一个种子相当（随机数、初始化、每轮沿用
+  软分配这几点不同）。
+- **GPU**：库有全局状态，同一时间只跑一个调用、只用一块卡；缓冲区在调用之间保留，
+  `free_gpu_memory()` 释放。`device=` 可选其他卡，但 0 号以外没有测过。
+- **CPU 版比 brisc 多占一份 PC 大小的内存**。批次数达到几千时会走一条备用路径，
+  只在小规模测试中覆盖过。
+- `eca_harmony.gpu.pca_gpu` 是一个分块的 GPU PCA，属于实验性功能。
+
+## 测试
+
+```bash
+pip install pytest harmonypy
+pytest tests
+```
+
+GPU 测试在没有编译 GPU 库或没有 GPU 时自动跳过。
+
+## 致谢与许可
+
+- CPU 部分的 k-means 和内部用作基准的 Harmony 实现来自
+  [brisc](https://github.com/briscverse/brisc)（MIT 许可，© Michael Wainberg 与
+  Keon Arbabi），对应的上游提交记录在 `UPSTREAM_COMMIT`，已同步到 2026-12-02。
+- 算法是 Korsunsky 等人的 [Harmony](https://github.com/immunogenomics/harmony)
+  及其 Harmony2 版本。
+- 本仓库沿用 MIT 许可，见 `LICENSE`。
