@@ -177,8 +177,9 @@ change.
 - **Hand-written matrix kernels (CPU).** On x86-64 Linux the three matrix
   products of the loop use kernels written for these narrow shapes
   (`gemm_kernels.h`) instead of the BLAS. With AVX-512 they are 1.1-1.5x
-  faster than OpenBLAS on these shapes, 8-18% end to end; with AVX2 only,
-  1.05-1.25x and 0-6% end to end. The choice is made at run time, so the same
+  faster than OpenBLAS on these shapes, 8-18% end to end. With AVX2 only
+  they are 1.05-1.25x faster on the products themselves, which does not show
+  end to end (-2% to +5%, within noise). The choice is made at run time, so the same
   build runs everywhere; other machines use the BLAS that SciPy ships.
   `ECA_HARMONY_KERNELS=blas` (or `avx2`) overrides it.
 - **GPU**: the whole pipeline (ordering, k-means, clustering, correction) runs
