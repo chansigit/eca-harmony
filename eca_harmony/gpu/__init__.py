@@ -83,7 +83,8 @@ def _load():
             c.c_int, c.c_int, c.c_float, c.c_float, c.c_float, c.c_float,
             c.c_float, c.c_int, c.c_float, c.c_longlong, c.c_ulonglong,
             c.c_int, c.c_int, c.c_int, c.c_void_p, c.c_void_p, c.c_void_p,
-            c.c_int, c.c_int, c.c_int, c.c_float, c.c_longlong, c.c_int]
+            c.c_int, c.c_int, c.c_int, c.c_float, c.c_longlong, c.c_int,
+            c.c_float]
         lib.hg_pca.restype = c.c_int
         lib.hg_pca.argtypes = [
             c.c_void_p, c.c_void_p, c.c_void_p, c.c_longlong, c.c_int, c.c_int,
@@ -263,8 +264,8 @@ def eharmonize_gpu(PCs, batch_labels, *, num_clusters=None, max_iterations=10,
                   max_clustering_iterations=2, block_proportion=0.1,
                   tolerance=0.01, theta=2.0, tau=0.0, alpha=0.2, sigma=0.1,
                   num_kmeans_iterations=25, kmeans_tolerance=1e-2,
-                  kmeans_sample=None, half_transfer=False, seed=0,
-                  num_threads=8, out=None, output=None, device=None,
+                  kmeans_sample=None, kmeans_epochs=2, half_transfer=False,
+                  seed=0, num_threads=8, out=None, output=None, device=None,
                   correction_chunk=None, precision='auto', return_info=False):
     """
     Harmony on the GPU. Same model as brisc's `harmonize(...,
@@ -304,9 +305,14 @@ def eharmonize_gpu(PCs, batch_labels, *, num_clusters=None, max_iterations=10,
                           scratch space is about 6 * (num_clusters + num_PCs)
                           bytes per cell of a chunk; the result does not
                           depend on it.
-        kmeans_sample: number of (randomly chosen) cells the k-means
-                       initialisation runs on; default 500 per cluster.
-                       0 = all cells.
+        kmeans_sample: number of (randomly chosen) cells the initialisation
+                       runs on; default 500 per cluster. 0 = all cells.
+        kmeans_epochs: the initial centroids come from e-means (Bessa et al.
+                       2026, arXiv:2611.09501: mini-batch k-means with
+                       moving-average centroids) run for this many passes
+                       over that sample. 0 = Lloyd's k-means instead, for
+                       at most `num_kmeans_iterations` iterations or until
+                       its loss falls by less than `kmeans_tolerance`.
         half_transfer: move data to and from the GPU as float16 (the
                        correction is subtracted from the exact float32 PCs on
                        the CPU). A few percent faster; rounding is ~1e-4 but
@@ -344,6 +350,8 @@ def eharmonize_gpu(PCs, batch_labels, *, num_clusters=None, max_iterations=10,
             0 < alpha < 1 and sigma > 0 and max_iterations >= 1 and
             max_clustering_iterations >= 1 and num_kmeans_iterations >= 1):
         raise ValueError('invalid parameter value')
+    if not 0 <= kmeans_epochs <= 1000:
+        raise ValueError('kmeans_epochs must be in [0, 1000]')
     if max_clustering_iterations < 2:
         raise ValueError('max_clustering_iterations must be at least 2: the '
                          'correction is fitted on one pass and applied in '
@@ -364,7 +372,7 @@ def eharmonize_gpu(PCs, batch_labels, *, num_clusters=None, max_iterations=10,
             timings.ctypes.data, info.ctypes.data, int(device),
             int(src.on_device), int(dst.on_device), float(tau),
             0 if correction_chunk is None else max(1, int(correction_chunk)),
-            int(use_half))
+            int(use_half), float(kmeans_epochs))
     if rc == -3:
         raise ValueError('PCs contains NaN/infinite values or an all-zero row')
     if rc == -5:

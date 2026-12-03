@@ -358,6 +358,141 @@ __global__ void k_cupd(float* Csum, float* cnt, float* C, float* cn, int K, int 
 
 // ---- cell orders
 // key[i] = 32 random bits for cell i (sorting by them gives a random permutation)
+// ---- e-means (Bessa et al. 2026, arXiv:2611.09501, Algorithm 1; see emeans()
+// in fast.pyx for the CPU version of the same): mini-batch k-means in which
+// every centroid is a moving average of the cells assigned to it.
+
+__device__ inline unsigned long long mix64(unsigned long long z) {
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull; z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    return z ^ (z >> 31);
+}
+// Pseudo-random permutation of [0, n): a 4-round Feistel network on 2 * half
+// bits, re-applied until the result is below n. Evaluated per index, so a
+// pass's random order of the rows needs no table.
+__device__ inline unsigned long long permute(unsigned long long i, unsigned long long n, int half,
+                                             unsigned long long key) {
+    const unsigned long long mask = (1ull << half) - 1;
+    while (true) {
+        unsigned long long l = i >> half, r = i & mask;
+        for (int rnd = 0; rnd < 4; rnd++) {
+            unsigned long long x = l ^ (mix64(r + key + (unsigned long long)rnd * 0x9E3779B97F4A7C15ull) & mask);
+            l = r; r = x;
+        }
+        i = (l << half) | r;
+        if (i < n) return i;
+    }
+}
+
+// The sample (the first n rows of Z) in a fresh random order: Xs[i] = Z[p(i)],
+// flag[i] = lab[p(i)] (-1: a padding row). One warp per row.
+template <class T>
+__global__ void k_shuffle(const T* Z, const int* lab, T* Xs, int* flag, int n, int d, int half,
+                          unsigned long long key) {
+    long long g = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    int i = (int)(g >> 5), lane = (int)(g & 31);
+    if (i >= n) return;
+    const int r = (int)permute((unsigned long long)i, (unsigned long long)n, half, key);
+    const T* src = Z + (size_t)r * d; T* dst = Xs + (size_t)i * d;
+    for (int j = lane; j < d; j += 32) dst[j] = src[j];
+    if (lane == 0) flag[i] = lab[r];
+}
+
+// A batch: every row to its nearest centroid (the largest x.c - |c|^2 / 2; S
+// holds the x.c), and the row added to that centroid's sum and count. One warp
+// per row. The sums are double: the rows arrive in no fixed order, and in float
+// the last bits of a sum would depend on it; a centroid a hair's breadth
+// different then tips an assignment or a revival, and two runs of e-means end
+// 1% apart.
+template <class T>
+__global__ void k_nearest_add(const T* S, const float* cn, const T* X, const int* flag,
+                              double* Csum, float* cnt, int n, int K, int d) {
+    long long g = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    int i = (int)(g >> 5), lane = (int)(g & 31);
+    if (i >= n || flag[i] < 0) return;
+    const T* s = S + (size_t)i * K;
+    float m = -3.0e38f; int a = 0;
+    for (int j = lane; j < K; j += 32) { float v = tof(s[j]) - cn[j]; if (v > m) { m = v; a = j; } }
+    for (int o = 16; o > 0; o >>= 1) {
+        float m2 = __shfl_xor_sync(0xffffffffu, m, o); int a2 = __shfl_xor_sync(0xffffffffu, a, o);
+        if (m2 > m || (m2 == m && a2 < a)) { m = m2; a = a2; }
+    }
+    const T* x = X + (size_t)i * d;
+    for (int j = lane; j < d; j += 32) atomicAdd(&Csum[(size_t)a * d + j], (double)tof(x[j]));
+    if (lane == 0) atomicAdd(&cnt[a], 1.f);
+}
+
+// |c|^2 / 2 and the float16 copy of every centroid, for the next batch.
+__global__ void k_cnh(const float* C, float* cn, __half* Ch, int K, int d) {
+    int k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k >= K) return;
+    float q = 0;
+    for (int j = 0; j < d; j++) { float v = C[(size_t)k * d + j]; q += v * v; Ch[(size_t)k * d + j] = __float2half(v); }
+    cn[k] = 0.5f * q;
+}
+
+// The moving averages take a step towards the batch means, one thread per
+// centroid: N <- (1 - a) N + a n, c <- c + (a n / N)(sum / n - c). The batch's
+// sums and counts are cleared; on the last pass they are also added to psum,
+// pcnt. `finish`: also what k_cnh does (not when a revival follows).
+__global__ void k_ema(float* C, float* usage, double* Csum, float* cnt, float* psum, float* pcnt,
+                      float* cn, __half* Ch, int K, int d, float alpha, int last, int finish) {
+    int k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k >= K) return;
+    const float n = cnt[k];
+    float u = usage[k] * (1.f - alpha);
+    if (n > 0.f) {
+        const float mass = u + alpha * n, w = alpha * n / mass, inv = 1.f / n;
+        for (int j = 0; j < d; j++) {
+            const size_t p = (size_t)k * d + j; const float sum = (float)Csum[p];
+            C[p] += w * (sum * inv - C[p]);
+            if (last) psum[p] += sum;
+            Csum[p] = 0;
+        }
+        if (last) pcnt[k] += n;
+        u = mass; cnt[k] = 0;
+    }
+    usage[k] = u;
+    if (finish) {
+        float q = 0;
+        for (int j = 0; j < d; j++) { float v = C[(size_t)k * d + j]; q += v * v; Ch[(size_t)k * d + j] = __float2half(v); }
+        cn[k] = 0.5f * q;
+    }
+}
+
+// Revival: centroids whose mass is below a tenth of the mean are moved onto
+// busy ones, drawn without replacement in proportion to their mass, which they
+// split in two (the copies told apart in one coordinate, the mass halved). A
+// single thread; `key` is scratch of K floats, left zeroed.
+__global__ void k_revive(float* C, float* usage, float* key, int K, int d, unsigned long long state) {
+    if (blockIdx.x || threadIdx.x) return;
+    float total = 0;
+    for (int k = 0; k < K; k++) total += usage[k];
+    const float thr = 0.1f * total / K;
+    for (int k = 0; k < K; k++) {
+        if (usage[k] < thr) { key[k] = -3.0e38f; continue; }   // to be revived
+        const float u = ((float)(mix64(state + (unsigned long long)k * 0x9E3779B97F4A7C15ull) >> 40) + 0.5f) / 16777216.f;
+        key[k] = logf(usage[k]) - logf(-logf(u));
+    }
+    for (int k = 0; k < K; k++) {
+        if (key[k] != -3.0e38f) continue;
+        int q = -1; float best = -1.0e38f;
+        for (int j = 0; j < K; j++) if (key[j] > best) { best = key[j]; q = j; }
+        if (q < 0) break;                                       // no donor left
+        key[q] = -2.0e38f;
+        for (int j = 0; j < d; j++) C[(size_t)k * d + j] = C[(size_t)q * d + j];
+        C[(size_t)k * d] = nextafterf(C[(size_t)q * d], 3.0e38f);
+        usage[q] *= 0.5f; usage[k] = usage[q];
+    }
+    for (int k = 0; k < K; k++) key[k] = 0;
+}
+
+// At the end every centroid is the mean of the cells the last pass gave it.
+__global__ void k_close(float* C, const float* psum, const float* pcnt, int K, int d) {
+    int k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k >= K || !(pcnt[k] > 0.f)) return;
+    for (int j = 0; j < d; j++) C[(size_t)k * d + j] = psum[(size_t)k * d + j] / pcnt[k];
+}
+
 __global__ void k_randkey(unsigned* key, int n, unsigned long long seed) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -389,7 +524,7 @@ struct Gpu {
     cudaStream_t s_up = nullptr, s_cmp = nullptr;  // PCA: uploads / compute run concurrently
     std::vector<cudaEvent_t> ev;
     size_t capNd = 0, capRaw = 0, capN = 0, capRb = 0, capPc = 0, capTt = 0, capTiles = 0, capBT = 0,
-           capCT = 0;  // capNd, capRb in bytes
+           capCT = 0, capXs = 0, capRs = 0;  // capNd, capRb, capXs, capRs in bytes
     int h16 = 0;        // Z and R stored as __half
     __half* Yh = 0;     // half copy of the centroids for the half gemm
     __half* Wh = 0;     // ... and of the correction coefficients
@@ -398,13 +533,16 @@ struct Gpu {
     // Tt: that chunk's sums R^T P, a K x d matrix per tile
     float *raw = 0, *Z = 0, *Pc = 0, *Rb = 0, *Tt = 0, *okm = 0, *oen = 0, *O = 0, *Onew = 0,
           *Oblk = 0, *L = 0, *Prb = 0, *Nb = 0, *Th = 0, *Ysum = 0, *Ynew = 0, *Yblk = 0, *Yblk2 = 0, *Y = 0,
-          *W = 0, *C = 0, *Csum = 0, *cnt = 0, *cn = 0;
+          *W = 0, *C = 0, *Csum = 0, *cnt = 0, *cn = 0,
+          *Xs = 0, *Rs = 0, *usage = 0, *psum = 0, *pcnt = 0;   // e-means: the shuffled sample, a batch's
+                                                                // dot products, masses, last-pass sums
     int *ord_blk = 0, *lab = 0, *klab = 0, *kidx = 0, *bad = 0, *counts = 0,
         *tfirst = 0, *tn = 0, *tbatch = 0;   // the tiles of all blocks, block after block
     // device arrays of pointers for the batched products: per tile, its batch's W
     // (float, half); per tile of a block, its rows of Rb; per tile of a chunk, of Pc
     void **pA = 0, **pAh = 0, **pB = 0, **pC = 0;
     double* acc = 0;
+    double* Csd = 0;    // e-means: a batch's sums per centroid
     void* pinned = 0; size_t pinned_bytes = 0;
 } G;
 
@@ -451,6 +589,14 @@ const long long CHUNK_ROWS = 1 << 18;
 const size_t TT_BYTES = (size_t)96 << 20;
 // cells per cluster that the first, penalty-free assignment pass looks at (as on the CPU)
 const int FIRST_PASS_CELLS = 300;
+// e-means: the batch is this many times the paper's batch law (the initial
+// step still comes from its step law, for that batch). The law was fitted for
+// large inputs; on a sample of 50-100,000 cells it gives about 80 steps of
+// 1-2 thousand rows, each of which costs a fixed 30 us of kernel launches
+// here (and about 100 us of thread start-up on the CPU). With 4 times the
+// batch, 20 steps still end 1.1-1.3% below the loss of Lloyd's algorithm
+// stopped at its tolerance (the law's batch: 1.5-2.0%; 8 times: 0.3-0.5%).
+const double EMEANS_BATCH = 4;
 
 // Np: rows of the block order with its padding (an upper bound); rb: rows of
 // the largest block (likewise). host_io: whether an (N x d) float array is
@@ -478,6 +624,7 @@ int ensure(long long N, long long Np, long long rb, int d, int K, int B, int nbl
         CK(dalloc(G.Yblk, Kd * nblk)); CK(dalloc(G.Yblk2, Kd * nblk)); CK(dalloc(G.Y, Kd)); CK(dalloc(G.W, BK * d));
         CK(dalloc(G.C, Kd)); CK(dalloc(G.Csum, Kd)); CK(dalloc(G.cnt, K));
         CK(dalloc(G.cn, K)); CK(dalloc(G.kidx, K)); CK(dalloc(G.Yh, Kd)); CK(dalloc(G.Wh, BK * d));
+        CK(dalloc(G.usage, K)); CK(dalloc(G.psum, Kd)); CK(dalloc(G.pcnt, K)); CK(dalloc(G.Csd, Kd));
         CK(dalloc(G.counts, (size_t)nblk * B));
     }
     G.d = d; G.K = K; G.B = B; G.nblk = nblk;
@@ -700,7 +847,7 @@ struct PcaBuf {
 } P;
 
 void free_all() {
-    float** fs[] = {&G.raw, &G.Z, &G.Pc, &G.Rb, &G.Tt, &G.okm, &G.oen, &G.O, &G.Onew, &G.Oblk, &G.L,
+    float** fs[] = {&G.raw, &G.Z, &G.Pc, &G.Rb, &G.Tt, &G.Xs, &G.Rs, &G.usage, &G.psum, &G.pcnt, &G.okm, &G.oen, &G.O, &G.Onew, &G.Oblk, &G.L,
                     &G.Prb, &G.Nb, &G.Th, &G.Ysum, &G.Ynew, &G.Yblk, &G.Yblk2, &G.Y, &G.W, &G.C, &G.Csum, &G.cnt, &G.cn,
                     &P.data, &P.dense, &P.a, &P.b, &P.base, &P.C, &P.colsum, &P.ones, &P.W, &P.V,
                     &P.off, &P.out, &P.work};
@@ -710,6 +857,8 @@ void free_all() {
     for (auto f : is) { if (*f) cudaFree(*f); *f = 0; }
     if (G.acc) cudaFree(G.acc);
     G.acc = 0;
+    if (G.Csd) cudaFree(G.Csd);
+    G.Csd = 0;
     if (G.Yh) cudaFree(G.Yh);
     G.Yh = 0;
     if (G.Wh) cudaFree(G.Wh);
@@ -721,6 +870,7 @@ void free_all() {
     if (G.pinned) cudaFreeHost(G.pinned);
     G.pinned = 0; G.pinned_bytes = 0;
     G.capNd = G.capRaw = G.capN = G.capRb = G.capPc = G.capTt = G.capTiles = G.capBT = G.capCT = 0;
+    G.capXs = G.capRs = 0;
     G.d = G.K = G.B = G.nblk = 0;
     P = PcaBuf();
 }
@@ -972,7 +1122,8 @@ extern "C" int hg_run(const float* pcs, const int32_t* batch, long long N_, int 
                       int max_iter, int n_clust, float block, float tol, float theta, float alpha,
                       float sigma, int km_iters, float km_tol, long long km_sample,
                       unsigned long long seed, int nthreads, int half, int profile, float* out,
-                      double* timings, int* info, int device, int in_dev, int out_dev, float tau, long long chunk, int h16) {
+                      double* timings, int* info, int device, int in_dev, int out_dev, float tau, long long chunk, int h16,
+                      float km_epochs) {
     const int N = (int)N_;
     const int bs = std::max(1, std::min(N, (int)std::ceil((double)N * block)));
     const int nblk = (N + bs - 1) / bs;
@@ -1085,7 +1236,8 @@ extern "C" int hg_run(const float* pcs, const int32_t* batch, long long N_, int 
     else rows_to(h16, src, G.ord_blk, G.Z, nullptr, Np, d, 1);
     tick(0);
 
-    // ---- k-means on (a random sample of) Z: random cells as initial centroids, Lloyd iterations
+    // ---- the initial centroids, from (a random sample of) Z: K random cells,
+    //      then e-means (km_epochs passes) or, with km_epochs = 0, Lloyd's k-means
     {
         std::vector<int> pick(K); std::vector<float> ones(K, 1.f);
         Rng rng(seed ^ 0xABCDEF12345ull);
@@ -1104,25 +1256,88 @@ extern "C" int hg_run(const float* pcs, const int32_t* batch, long long N_, int 
         CK(cudaMemcpy(G.cnt, ones.data(), K * sizeof(float), cudaMemcpyHostToDevice));
         rows_from(h16, G.Z, G.kidx, G.Csum, nullptr, K, d, 0);
         k_cupd<<<tgrid(K), 128>>>(G.Csum, G.cnt, G.C, G.cn, K, d);
-        double old = -1; int it = 0;
-        for (it = 1; it <= km_iters; it++) {
-            for (int q = 0; q < mb; q++) {  // a block's dot products, then its assignments
-                const size_t s = rowoff(q); const int n = (int)(rowoff(q + 1) - s);
-                CK(gemm_dot(Zat(s), n, G.C, G.Rb));
-                if (h16) k_assign<__half><<<wgrid(n), 256>>>((const __half*)G.Rb, G.cn, G.klab + s, G.okm + s, n, K, G.lab + s);
-                else k_assign<float><<<wgrid(n), 256>>>(G.Rb, G.cn, G.klab + s, G.okm + s, n, K, G.lab + s);
+        if (km_epochs > 0) {
+            // The recipe: batch size and initial step from the paper's scaling laws
+            // (constants of the reference implementation, faiss/contrib/e_means),
+            // the batch EMEANS_BATCH times the law's.
+            auto pow2 = [](double v) { if (v <= 1) return 1.0; double lo = std::exp2(std::floor(std::log2(v))); return v / lo < 2 * lo / v ? lo : 2 * lo; };
+            const double T = km_epochs, cB = d > 16 ? 0.035134 : 0.00439175;
+            double Bd = pow2(EMEANS_BATCH * cB * std::pow((double)K, 0.134749) * std::pow((double)M, 0.876473) *
+                             std::pow(T, 0.813344));
+            Bd = std::min(Bd, d > 16 ? pow2(M / 2.0) : std::floor(M / 2.0));
+            const int Bt = (int)std::max(1.0, std::min(Bd, (double)Mp));   // rows per batch
+            const double alpha0 = std::min(1.0, std::max(1e-4, 0.8244 * std::pow((double)K, -0.4617) * std::pow((double)Bt, 0.9003) *
+                                                         std::pow((double)M, -0.4498) * std::pow(T, -0.1057)));
+            // whole passes over the sample, and before the last of them the fraction of one
+            std::vector<int> erows((int)std::floor(T), Mp);
+            const int part = (int)std::lround((T - std::floor(T)) * Mp);
+            if (part > 0) erows.insert(erows.begin() + std::max<int>((int)erows.size() - 1, 0), part);
+            if (erows.empty()) erows.push_back(Mp);
+            long long total_steps = 0;
+            for (int rws : erows) total_steps += (rws + Bt - 1) / Bt;
+            if ((size_t)Mp * d * ss > G.capXs) { CK(dalloc(G.Xs, ((size_t)Mp * d * ss + 3) / 4)); G.capXs = (size_t)Mp * d * ss; }
+            if ((size_t)Bt * K * ss > G.capRs) { CK(dalloc(G.Rs, ((size_t)Bt * K * ss + 3) / 4)); G.capRs = (size_t)Bt * K * ss; }
+            std::vector<float> mass(K, 1.f / 65536);     // the initial mass of a centroid
+            CK(cudaMemcpy(G.usage, mass.data(), K * sizeof(float), cudaMemcpyHostToDevice));
+            CK(cudaMemsetAsync(G.psum, 0, Kd * sizeof(float), 0));
+            CK(cudaMemsetAsync(G.pcnt, 0, K * sizeof(float), 0));
+            CK(cudaMemsetAsync(G.Csd, 0, Kd * sizeof(double), 0));
+            k_cnh<<<tgrid(K), 128>>>(G.C, G.cn, G.Yh, K, d);
+            int hb = 1;
+            while ((1ull << (2 * hb)) < (unsigned long long)Mp) hb++;
+            long long step = 0;
+            for (size_t e = 0; e < erows.size(); e++) {
+                const int last = e + 1 == erows.size();
+                // this pass's order of the rows (padding rows come along, flagged)
+                if (h16) k_shuffle<__half><<<wgrid(Mp), 256>>>((const __half*)G.Z, G.lab, (__half*)G.Xs, G.klab, Mp, d, hb, rng.next());
+                else k_shuffle<float><<<wgrid(Mp), 256>>>(G.Z, G.lab, G.Xs, G.klab, Mp, d, hb, rng.next());
+                for (int begin = 0; begin < erows[e]; begin += Bt, step++) {
+                    const int n = std::min(Bt, erows[e] - begin);
+                    const void* Xb = (const char*)G.Xs + (size_t)begin * d * ss;
+                    const double frac = (double)std::min(step, total_steps) / std::max<long long>(1, total_steps);
+                    const float al = (float)(alpha0 * (0.1 + 0.9 * 0.5 * (1.0 + std::cos(3.14159265358979323846 * frac))));
+                    const int revive = (step + 1) % 5 == 0;
+                    // the batch's rows to their nearest centroids, their sums and counts
+                    if (h16) {
+                        CK(cublasGemmEx(G.h, CUBLAS_OP_T, CUBLAS_OP_N, K, n, d, &ONE, G.Yh, CUDA_R_16F, d, Xb, CUDA_R_16F, d,
+                                        &ZERO, G.Rs, CUDA_R_16F, K, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                        k_nearest_add<__half><<<wgrid(n), 256>>>((const __half*)G.Rs, G.cn, (const __half*)Xb, G.klab + begin, G.Csd, G.cnt, n, K, d);
+                    } else {
+                        CK(cublasSgemm(G.h, CUBLAS_OP_T, CUBLAS_OP_N, K, n, d, &ONE, G.C, d, (const float*)Xb, d, &ZERO, G.Rs, K));
+                        k_nearest_add<float><<<wgrid(n), 256>>>(G.Rs, G.cn, (const float*)Xb, G.klab + begin, G.Csd, G.cnt, n, K, d);
+                    }
+                    // the moving averages step towards the batch means (the step `al` is
+                    // annealed by a cosine to a tenth of its initial value)
+                    k_ema<<<tgrid(K), 128>>>(G.C, G.usage, G.Csd, G.cnt, G.psum, G.pcnt, G.cn, G.Yh, K, d, al, last, !revive);
+                    if (revive) {
+                        k_revive<<<1, 32>>>(G.C, G.usage, G.cnt, K, d, rng.next());
+                        k_cnh<<<tgrid(K), 128>>>(G.C, G.cn, G.Yh, K, d);
+                    }
+                }
             }
-            CK(cudaMemsetAsync(G.acc, 0, sizeof(double), 0));
-            k_sum<<<dim3((Mp + 255) / 256), 256>>>(G.okm, Mp, G.acc);
-            if (h16) k_accum<__half><<<dim3((unsigned)(((long long)Mp * d + 255) / 256)), 256>>>((const __half*)G.Z, G.klab, G.Csum, G.cnt, Mp, d);
-            else k_accum<float><<<dim3((unsigned)(((long long)Mp * d + 255) / 256)), 256>>>(G.Z, G.klab, G.Csum, G.cnt, Mp, d);
-            k_cupd<<<tgrid(K), 128>>>(G.Csum, G.cnt, G.C, G.cn, K, d);
-            double sb; CK(cudaMemcpy(&sb, G.acc, sizeof(double), cudaMemcpyDeviceToHost));
-            double tot = (double)M - 2 * sb;
-            if (old >= 0 && old - tot < km_tol * old) break;
-            old = tot;
+            k_close<<<tgrid(K), 128>>>(G.C, G.psum, G.pcnt, K, d);
+            info[1] = (int)std::ceil(T);
+        } else {
+            double old = -1; int it = 0;
+            for (it = 1; it <= km_iters; it++) {
+                for (int q = 0; q < mb; q++) {  // a block's dot products, then its assignments
+                    const size_t s = rowoff(q); const int n = (int)(rowoff(q + 1) - s);
+                    CK(gemm_dot(Zat(s), n, G.C, G.Rb));
+                    if (h16) k_assign<__half><<<wgrid(n), 256>>>((const __half*)G.Rb, G.cn, G.klab + s, G.okm + s, n, K, G.lab + s);
+                    else k_assign<float><<<wgrid(n), 256>>>(G.Rb, G.cn, G.klab + s, G.okm + s, n, K, G.lab + s);
+                }
+                CK(cudaMemsetAsync(G.acc, 0, sizeof(double), 0));
+                k_sum<<<dim3((Mp + 255) / 256), 256>>>(G.okm, Mp, G.acc);
+                if (h16) k_accum<__half><<<dim3((unsigned)(((long long)Mp * d + 255) / 256)), 256>>>((const __half*)G.Z, G.klab, G.Csum, G.cnt, Mp, d);
+                else k_accum<float><<<dim3((unsigned)(((long long)Mp * d + 255) / 256)), 256>>>(G.Z, G.klab, G.Csum, G.cnt, Mp, d);
+                k_cupd<<<tgrid(K), 128>>>(G.Csum, G.cnt, G.C, G.cn, K, d);
+                double sb; CK(cudaMemcpy(&sb, G.acc, sizeof(double), cudaMemcpyDeviceToHost));
+                double tot = (double)M - 2 * sb;
+                if (old >= 0 && old - tot < km_tol * old) break;
+                old = tot;
+            }
+            info[1] = std::min(it, km_iters);
         }
-        info[1] = std::min(it, km_iters);
         rows(G.C, nullptr, G.Y, nullptr, K, d, 1);
     }
     int bad; CK(cudaMemcpy(&bad, G.bad, sizeof(int), cudaMemcpyDeviceToHost));

@@ -559,6 +559,16 @@ def kmeans(const float[:, ::1] X, float[:, ::1] Y, const int max_iter, const flo
     return min(it, max_iter)
 
 
+# e-means: the batch is this many times the paper's batch law (the initial step
+# still comes from its step law, for that batch). The law was fitted for large
+# inputs; on a sample of 50-100,000 cells it gives about 80 steps of 1-2
+# thousand rows, each of which costs a fixed 100 us of thread start-up here
+# (30 us of kernel launches on the GPU). With 4 times the batch, 20 steps still
+# end 1.1-1.3% below the loss of Lloyd's algorithm stopped at its tolerance
+# (the law's batch: 1.5-2.0%; 8 times: 0.3-0.5%).
+EMEANS_BATCH = 4.0
+
+
 def emeans(const float[:, ::1] X, float[:, ::1] Y, const double num_epochs,
            const unsigned long long seed, const int num_threads):
     """
@@ -573,7 +583,8 @@ def emeans(const float[:, ::1] X, float[:, ::1] Y, const double num_epochs,
 
     with the step a annealed by a cosine from a0 to a0 / 10. The batch size and
     a0 come from the paper's fitted scaling laws (the constants are those of
-    the reference implementation, faiss/contrib/e_means). Every five updates,
+    the reference implementation, faiss/contrib/e_means), with the batch
+    EMEANS_BATCH times the law's (see there). Every five updates,
     centroids whose mass N_j is below a tenth of the mean are moved onto busy
     ones, drawn in proportion to their mass, splitting those in two. At the
     end each centroid is the plain mean of the cells the last pass assigned to
@@ -604,7 +615,7 @@ def emeans(const float[:, ::1] X, float[:, ::1] Y, const double num_epochs,
             return 1
         low = 2 ** int(math.floor(math.log2(value)))
         return low if value / low < 2 * low / value else 2 * low
-    cdef int B = max(1, min(min(pow2(raw), pow2(M / 2) if d > 16 else M // 2), M))
+    cdef int B = max(1, min(min(pow2(raw * EMEANS_BATCH), pow2(M / 2) if d > 16 else M // 2), M))
     cdef double alpha0 = min(max(0.8244 * math.pow(K, -0.4617) * math.pow(B, 0.9003) * math.pow(M, -0.4498) *
                                  math.pow(num_epochs, -0.1057), 1e-4), 1.0)
     # whole passes, then a last, partial one if num_epochs has a fraction

@@ -26,11 +26,11 @@ an RTX 3090 (24 GB).
 
 | dataset | cells | batches | harmonypy 2.1 | brisc | **eca (CPU)** | **eca (GPU)** | rapids-singlecell 0.18 |
 |---|---|---|---|---|---|---|---|
-| dkd | 39k | 11 | 0.81 s | 173 ms | **31 ms** | **6.0 ms** | 94 ms |
-| gtex_v9 | 208k | 15 | 2.03 s | 554 ms | **91 ms** | **15.0 ms** | 263 ms |
-| hypomap | 384k | 24 | 3.06 s | 560 ms | **117 ms** | **18.6 ms** | 412 ms |
-| immune_cell_atlas | 325k | 12 | 2.53 s | 513 ms | **101 ms** | **16.6 ms** | 352 ms |
-| mouse_pancreas_atlas | 291k | 56 | 3.93 s | 503 ms | **121 ms** | **19.1 ms** | 342 ms |
+| dkd | 39k | 11 | 0.81 s | 173 ms | **27 ms** | **6.1 ms** | 94 ms |
+| gtex_v9 | 208k | 15 | 2.03 s | 554 ms | **90 ms** | **14.9 ms** | 263 ms |
+| hypomap | 384k | 24 | 3.06 s | 560 ms | **114 ms** | **18.9 ms** | 412 ms |
+| immune_cell_atlas | 325k | 12 | 2.53 s | 513 ms | **100 ms** | **16.4 ms** | 352 ms |
+| mouse_pancreas_atlas | 291k | 56 | 3.93 s | 503 ms | **121 ms** | **19.2 ms** | 342 ms |
 
 ### Real data: peak memory (input not counted)
 
@@ -41,24 +41,24 @@ likewise includes the result array.
 
 | dataset | input | brisc | **eca (CPU)** | **eca (GPU)** | rapids-singlecell |
 |---|---|---|---|---|---|
-| dkd | 7 MiB | 47 MiB | **25 MiB** | **36 MiB** | 68 MiB |
-| gtex_v9 | 40 MiB | 184 MiB | **98 MiB** | **84 MiB** | 298 MiB |
-| hypomap | 73 MiB | 311 MiB | **168 MiB** | **150 MiB** | 684 MiB |
-| immune_cell_atlas | 62 MiB | 269 MiB | **145 MiB** | **130 MiB** | 460 MiB |
-| mouse_pancreas_atlas | 55 MiB | 245 MiB | **132 MiB** | **128 MiB** | 388 MiB |
+| dkd | 7 MiB | 47 MiB | **25 MiB** | **42 MiB** | 68 MiB |
+| gtex_v9 | 40 MiB | 184 MiB | **97 MiB** | **94 MiB** | 298 MiB |
+| hypomap | 73 MiB | 311 MiB | **168 MiB** | **160 MiB** | 684 MiB |
+| immune_cell_atlas | 62 MiB | 269 MiB | **145 MiB** | **140 MiB** | 460 MiB |
+| mouse_pancreas_atlas | 55 MiB | 245 MiB | **132 MiB** | **138 MiB** | 388 MiB |
 
 ### Large inputs (synthetic data)
 
 | cells | brisc | **eca (CPU)** | **eca (GPU)** | rapids-singlecell |
 |---|---|---|---|---|
 | 1M | 2.40 s | **0.35 s** | **0.07 s** | 0.77 s |
-| 10M | 22.8 s | **3.3 s** | **0.49 s** | 3.27 s |
+| 10M | 22.8 s | **3.4 s** | **0.48 s** | 3.27 s |
 | 24M | | | **1.4 s** | |
-| 40M | | | **2.3 s** | |
+| 40M | | | **2.2 s** | |
 | 64M | | | **3.5 s** | |
 
-A 24 GB card takes up to 64M cells (corrected in place on the GPU, 21.5 GB in
-use; 40M cells take 13.7 GB).
+A 24 GB card takes up to 64M cells (corrected in place on the GPU, 21.8 GB in
+use; 40M cells take 13.9 GB).
 
 ### Integration quality
 
@@ -144,8 +144,7 @@ PyTorch operations do); synchronize before timing it yourself.
 
 ### Main parameters
 
-Both functions take the same parameters with the same defaults, except where
-the table says otherwise.
+Both functions take the same parameters with the same defaults.
 
 | parameter | default | meaning |
 |---|---|---|
@@ -159,7 +158,7 @@ the table says otherwise.
 | `max_clustering_iterations` | 2 | clustering passes per Harmony iteration (at least 2) |
 | `block_proportion` | 0.1 | fraction of the cells updated at a time |
 | `precision` | `'auto'` | `'half'`, `'float32'` or `'auto'`; see below |
-| `kmeans_epochs` | 2 | CPU only: passes of e-means for the initial centroids; 0 = Lloyd's k-means, as on the GPU |
+| `kmeans_epochs` | 2 | passes of e-means for the initial centroids; 0 = Lloyd's k-means |
 | `seed` | 0 | random seed |
 
 ## Half-precision storage
@@ -204,12 +203,13 @@ integration metrics do not change.
   that is 17-50% faster end to end, with AVX2 only 13-20%. The choice is
   made at run time, so the same build runs everywhere; other machines use the
   BLAS that SciPy ships. `ECA_HARMONY_KERNELS=blas` (or `avx2`) overrides it.
-- **Initial centroids from e-means (CPU).** The clustering starts from
+- **Initial centroids from e-means.** The clustering starts from
   [e-means](https://arxiv.org/abs/2611.09501) (mini-batch k-means with
-  moving-average centroids) on a sample of 500 cells per cluster: two passes
-  reach the loss of Lloyd's k-means run for 25 iterations, in the time Lloyd's
-  took to reach its loose tolerance before. Harmony itself needs the same
-  number of iterations either way; the GPU version still uses Lloyd's.
+  moving-average centroids) on a sample of 500 cells per cluster. Two passes
+  end 1.1-1.3% below the loss of Lloyd's k-means stopped at its tolerance, in
+  half the time on the CPU and the same time on the GPU. The batch is four
+  times the paper's batch law: on a sample this small a step has a fixed
+  cost. Harmony itself needs the same number of iterations either way.
 - **The labels are not sorted.** Turning string batch labels into codes by
   sorting them (`np.unique`) takes 0.2 s for the object strings of 400,000
   cells, more than the rest of the CPU run and several times the GPU run. A
