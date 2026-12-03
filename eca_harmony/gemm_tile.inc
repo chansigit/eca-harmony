@@ -1,11 +1,11 @@
-// One register tile of each kernel, for GK_CB vectors by GK_RB rows. Included
-// repeatedly by gemm512.h with GK_CB, GK_RB, GK_FORV and GK_ROWS set: every
-// accumulator is a named variable so that it stays in a register (older
-// compilers keep arrays of vectors on the stack).
+// One register tile of each kernel, for GK_CB vectors by GK_RB rows, in the
+// instruction set that gemm_isa.inc is being included for. Every accumulator
+// is a named variable so that it stays in a register (older compilers keep
+// arrays of vectors on the stack).
 
 // out[n, K] = Z[n, d] . Yt[d, Kp]; returns the number of rows done
-GK_T static inline long GK_FN(gk_dot)(const float* Z, long n, int d, const float* y0,
-                                      int Kp, float* out, long ldo, __mmask16 tail) {
+GK_T static inline long GK_FN(dot)(const float* Z, long n, int d, const float* y0,
+                                   int Kp, float* out, long ldo, GK_MASK tail) {
     long i = 0;
     for (; i + GK_RB <= n; i += GK_RB) {
         GK_ROWS(GK_ROWZERO)
@@ -22,8 +22,8 @@ GK_T static inline long GK_FN(gk_dot)(const float* Z, long n, int d, const float
 
 // At[d, Kp] += X[n, d]^T . R[n, K]; does the first nd PCs' rows of At in
 // whole tiles and returns how many it did
-GK_T static inline int GK_FN(gk_sum)(const float* X, const float* r0, long ldr, long n,
-                                     int d, int nd, float* At, int Kp, __mmask16 tail) {
+GK_T static inline int GK_FN(sum)(const float* X, const float* r0, long ldr, long n,
+                                  int d, int nd, float* At, int Kp, GK_MASK tail) {
     int j = 0;
     for (; j + GK_RB <= nd; j += GK_RB) {
         GK_ROWS(GK_ROWZERO)
@@ -39,8 +39,8 @@ GK_T static inline int GK_FN(gk_sum)(const float* X, const float* r0, long ldr, 
 }
 
 // Z[n, d] -= R[n, K] . W[K, d]; returns the number of rows done
-GK_T static inline long GK_FN(gk_apply)(float* Z, const float* R, long ldr, long n, int d, int K,
-                                        const float* w0, long ldw, __mmask16 tail) {
+GK_T static inline long GK_FN(apply)(float* Z, const float* R, long ldr, long n, int d,
+                                     int K, const float* w0, long ldw, GK_MASK tail) {
     long i = 0;
     for (; i + GK_RB <= n; i += GK_RB) {
         GK_ROWS(GK_ROWZERO)

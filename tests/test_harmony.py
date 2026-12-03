@@ -242,30 +242,44 @@ def test_fast_half_precision():
     assert knn_purity(Z, celltype) > 0.9
 
 
-@pytest.mark.parametrize('n_pcs,num_clusters,fuse', [
-    (20, None, True), (50, 100, True), (50, 100, False), (7, 37, True),
-    (70, 130, False), (33, 16, True)])
-def test_avx512_kernels_match_blas(n_pcs, num_clusters, fuse, monkeypatch):
-    # the hand-written kernels (gemm512.h) against the BLAS they replace: same
-    # arithmetic in another order. Odd shapes exercise the masked tails, the
+@pytest.mark.parametrize('kernels', ['auto', 'avx2'])
+@pytest.mark.parametrize('n_pcs,num_clusters,fuse,precision', [
+    (20, None, True, 'float32'), (50, 100, True, 'float32'),
+    (50, 100, False, 'float32'), (7, 37, True, 'float32'),
+    (70, 130, False, 'float32'), (33, 16, True, 'float32'),
+    (50, 100, True, 'half'), (21, 43, False, 'half')])
+def test_kernels_match_blas(kernels, n_pcs, num_clusters, fuse, precision, monkeypatch):
+    # the hand-written kernels (gemm_kernels.h) against the BLAS they replace:
+    # same arithmetic in another order. Odd shapes exercise the tails, the
     # single-row tiles and the column blocks; `fuse` picks the correction's path
     import eca_harmony.fast as fast
     from eca_harmony import eharmonize
-    if not fast.avx512_kernels():
-        pytest.skip('no AVX-512 on this machine')
+    monkeypatch.delenv('ECA_HARMONY_KERNELS', raising=False)
+    monkeypatch.setattr(fast, 'kernels', kernels)
+    level = fast.kernel_level()
+    if level == 0 or (kernels == 'auto' and level == 1):   # nothing (new) to test
+        pytest.skip('no such kernels on this machine')
+    if precision == 'half' and not fast.half_supported():
+        pytest.skip('no float16 support in this build')
+    assert level == (1 if kernels == 'avx2' else 2)
     PCs, batch, _ = make_data(n_per=3000, n_pcs=n_pcs)
     monkeypatch.setattr(fast, 'fuse_limit_mb', 512 if fuse else 0)
     out = {}
-    for kernels in 'auto', 'blas':
-        monkeypatch.setattr(fast, 'kernels', kernels)
-        assert fast.avx512_kernels() == (kernels == 'auto')
-        out[kernels] = eharmonize(PCs, batch, num_clusters=num_clusters,
-                                  precision='float32', num_threads=4)
-    assert np.isfinite(out['auto']).all()
-    assert np.abs(out['auto'] - out['blas']).max() < 2e-3 * np.abs(out['blas']).max()
+    for k in kernels, 'blas':
+        monkeypatch.setattr(fast, 'kernels', k)
+        out[k] = eharmonize(PCs, batch, num_clusters=num_clusters,
+                            precision=precision, num_threads=4)
+    assert np.isfinite(out[kernels]).all()
+    tolerance = 2e-3 if precision == 'float32' else 2e-2
+    assert np.abs(out[kernels] - out['blas']).max() < tolerance * np.abs(out['blas']).max()
 
 
-def test_kernels_environment_switch(monkeypatch):
+def test_kernels_switches(monkeypatch):
     import eca_harmony.fast as fast
     monkeypatch.setenv('ECA_HARMONY_KERNELS', 'blas')
-    assert not fast.avx512_kernels()
+    assert fast.kernel_level() == 0
+    monkeypatch.setenv('ECA_HARMONY_KERNELS', 'avx2')
+    assert fast.kernel_level() <= 1
+    monkeypatch.setenv('ECA_HARMONY_KERNELS', 'nonsense')
+    with pytest.raises(ValueError):
+        fast.kernel_level()

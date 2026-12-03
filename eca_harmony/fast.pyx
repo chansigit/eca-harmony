@@ -101,28 +101,33 @@ cdef extern from * nogil:
     int FAST_HAVE_F16C
 
 
-cdef extern from "gemm512.h" nogil:
-    int gk_have_avx512()
-    void gk_dot(const float* Z, long n, int d, const float* Yt, int Kp, float* out,
-                long ldo, int K)
-    void gk_sum(const float* X, const float* R, long ldr, long n, int d, int K,
+cdef extern from "gemm_kernels.h" nogil:
+    int gk_level()
+    int gk_pad(int level, int K)
+    void gk_dot(int level, const float* Z, long n, int d, const float* Yt, int Kp,
+                float* out, long ldo, int K)
+    void gk_sum(int level, const float* X, const float* R, long ldr, long n, int d, int K,
                 float* At, int Kp)
-    void gk_apply(float* Z, const float* R, long ldr, long n, int d, int K,
+    void gk_apply(int level, float* Z, const float* R, long ldr, long n, int d, int K,
                   const float* W, long ldw)
 
 
-# 'auto': the AVX-512 kernels of gemm512.h where the CPU has AVX-512, the BLAS
-# elsewhere; 'blas': always the BLAS. Also set by ECA_HARMONY_KERNELS.
+# Which matrix kernels `run()` uses. 'auto': the hand-written ones of
+# gemm_kernels.h, AVX-512 or AVX2 as the CPU allows, and the BLAS on other
+# machines; 'avx2': the AVX2 ones even where AVX-512 is there; 'blas': always
+# the BLAS. The environment variable ECA_HARMONY_KERNELS overrides this.
 kernels = 'auto'
 # per-thread accumulators of the correction's sums are used up to this size
 fuse_limit_mb = 512
 
 
-def avx512_kernels():
-    """Whether `run()` uses the hand-written AVX-512 kernels on this machine."""
+def kernel_level():
+    """The kernels `run()` uses here: 2 = AVX-512, 1 = AVX2, 0 = the BLAS."""
     import os
-    return kernels != 'blas' and os.environ.get('ECA_HARMONY_KERNELS', 'auto') != 'blas' \
-        and bool(gk_have_avx512())
+    choice = os.environ.get('ECA_HARMONY_KERNELS') or kernels
+    if choice not in ('auto', 'avx2', 'blas'):
+        raise ValueError(f"kernels must be 'auto', 'avx2' or 'blas', not {choice!r}")
+    return 0 if choice == 'blas' else min(gk_level(), 1) if choice == 'avx2' else gk_level()
 
 
 def _aligned(shape, zero=False):
@@ -247,15 +252,19 @@ def run(const float[:, ::1] P, float[:, ::1] Z, float[:, ::1] R,
     cdef int N = P.shape[0], d = P.shape[1], K = Y.shape[0]
     cdef int nblk = (N + bs - 1) / bs, T = num_threads
     cdef int CH = max(32, min(256, bs / (4 * T)))
-    # With the AVX-512 kernels (gemm512.h): a thread's chunk of R has its rows
-    # padded to Kp floats, so that they start on cache lines; Yt = (2 / sigma)
-    # Y^T; and the sums R^T Z, R^T P are accumulated transposed, as [PC, cluster]
-    cdef bint k512 = avx512_kernels()
-    cdef int Kp = (K + 15) / 16 * 16
-    cdef int ldr = Kp if k512 else K        # row stride of Rbuf
-    cdef int ya = 1 if k512 else d          # [k, j] of an accumulator is at
-    cdef int yb = Kp if k512 else 1         # k * ya + j * yb
-    cdef int asz = d * Kp if k512 else K * d
+    # With the hand-written kernels (gemm_kernels.h; kl = 2 for AVX-512, 1 for
+    # AVX2, 0 for none): a thread's chunk of R has its rows padded to Kp floats,
+    # so that they start on vector boundaries; Yt = (2 / sigma) Y^T; and the
+    # sums R^T Z, R^T P are accumulated transposed, as [PC, cluster]. The AVX2
+    # kernels read up to 7 floats past the end of a row of R or W (see there),
+    # hence the spare batch in W and the detours for the last row of R below.
+    cdef int kl = kernel_level()
+    cdef bint hk = kl > 0
+    cdef int Kp = gk_pad(kl, K)
+    cdef int ldr = Kp if hk else K        # row stride of Rbuf
+    cdef int ya = 1 if hk else d          # [k, j] of an accumulator is at
+    cdef int yb = Kp if hk else 1         # k * ya + j * yb
+    cdef int asz = d * Kp if hk else K * d
     cdef int lr
     cdef float c = <float> 2 / sigma, one = 1, zero = 0, neg1 = -1, cinv = sigma / 2
     cdef char tN = b'N', tT = b'T'
@@ -294,7 +303,7 @@ def run(const float[:, ::1] P, float[:, ::1] Z, float[:, ::1] R,
     cdef float[:, :, ::1] Yblk = np.zeros((nblk, K, d), np.float32)
     cdef float[:, ::1] Yacc = np.zeros((T, asz), np.float32)
     cdef float[:, ::1] Yt = _aligned((d, Kp), zero=True)
-    cdef float[:, :, ::1] W = np.zeros((B, K, d), np.float32)
+    cdef float[:, :, ::1] W = np.zeros((B + 1, K, d), np.float32)
     cdef float[:, ::1] icpt = np.zeros((K, d), np.float32)
     cdef float[::1] cs = np.zeros(K, np.float32)
     cdef float[::1] Nb = np.zeros(B, np.float32)
@@ -305,7 +314,9 @@ def run(const float[:, ::1] P, float[:, ::1] Z, float[:, ::1] R,
     cdef int[:, ::1] rstart = np.zeros((nblk, B + 1), np.int32)
     cdef vector[int] seg_s, seg_e, task_first, task_batch, task_part
     cdef float[:, :, ::1] Tpart
-    cdef float[:, ::1] Rbuf = _aligned((T, CH * ldr))   # a thread's chunk of R
+    # a thread's chunk of R. Zeroed: the AVX2 kernels read the padding of its
+    # rows, which nothing writes (and stray denormals there cost dearly)
+    cdef float[:, ::1] Rbuf = _aligned((T, CH * ldr), zero=True)
     cdef float[:, ::1] Zbuf = np.empty((T, CH * d), np.float32)   # ... and of Z
     cdef unsigned short[:, ::1] Hbuf = np.empty((T, CH * K if h16 else 1), np.uint16)
     cdef float[:, :, ::1] Tacc = np.zeros((T if fuse else 1, B if fuse else 1, asz), np.float32)
@@ -420,8 +431,8 @@ def run(const float[:, ::1] P, float[:, ::1] Z, float[:, ::1] R,
                             else:
                                 zp = &Z[s, 0]
                             # chunk of R = (2 / sigma) Z Y^T, then in place to the soft assignments
-                            if k512:
-                                gk_dot(zp, n, d, &Yt[0, 0], Kp, rb, ldr, K)
+                            if hk:
+                                gk_dot(kl, zp, n, d, &Yt[0, 0], Kp, rb, ldr, K)
                             else:
                                 sgemm(&tT, &tN, &K, &n, &d, &c, &Y[0, 0], &d, zp, &d,
                                       &zero, rb, &K)
@@ -477,8 +488,8 @@ def run(const float[:, ::1] P, float[:, ::1] Z, float[:, ::1] R,
                                     half_to_float(r, hb + <size_t> (i - s) * K, K)
                                 for j in range(K):
                                     op[j] = op[j] + r[j]
-                            if k512:
-                                gk_sum(zp, rb, ldr, n, d, K, &Yacc[t, 0], Kp)
+                            if hk:
+                                gk_sum(kl, zp, rb, ldr, n, d, K, &Yacc[t, 0], Kp)
                             else:
                                 sgemm(&tN, &tT, &d, &K, &n, &one, zp, &d, rb, &K,
                                       &one, &Yacc[t, 0], &d)
@@ -495,8 +506,8 @@ def run(const float[:, ::1] P, float[:, ::1] Z, float[:, ::1] R,
                                         while r1 < e and lab[r1] == bb:
                                             r1 = r1 + 1
                                         n = r1 - r0
-                                        if k512:
-                                            gk_sum(&P[r0, 0], rb + <size_t> (r0 - s) * ldr, ldr,
+                                        if hk:
+                                            gk_sum(kl, &P[r0, 0], rb + <size_t> (r0 - s) * ldr, ldr,
                                                    n, d, K, &Tacc[t, bb, 0], Kp)
                                         else:
                                             sgemm(&tN, &tT, &d, &K, &n, &one, <float*> &P[r0, 0], &d,
@@ -588,7 +599,7 @@ def run(const float[:, ::1] P, float[:, ::1] Z, float[:, ::1] R,
                 for tk in prange(ntasks, schedule='dynamic', num_threads=T):
                     b = task_batch[tk]
                     target = &W[b, 0, 0] if task_part[tk] < 0 else &Tpart[task_part[tk], 0, 0]
-                    if k512:
+                    if hk:
                         # into the thread's (idle) transposed accumulator, then to the target
                         op = &Yacc[threadid(), 0]
                         memset(op, 0, <size_t> asz * sizeof(float))
@@ -602,19 +613,25 @@ def run(const float[:, ::1] P, float[:, ::1] Z, float[:, ::1] R,
                             while r0 < seg_e[sg]:
                                 m = min(CH, seg_e[sg] - r0)
                                 half_rows(rb, ldr, &Rh[r0, 0], m, K)
-                                if k512:
-                                    gk_sum(&P[r0, 0], rb, ldr, m, d, K, op, Kp)
+                                if hk:
+                                    gk_sum(kl, &P[r0, 0], rb, ldr, m, d, K, op, Kp)
                                 else:
                                     sgemm(&tN, &tT, &d, &K, &m, &one, <float*> &P[r0, 0], &d, rb, &K,
                                           &beta, target, &d)
                                 beta = 1
                                 r0 = r0 + m
-                        elif k512:
-                            gk_sum(&P[s, 0], &R[s, 0], K, n, d, K, op, Kp)
+                        elif hk:
+                            if kl == 1 and s + n == N:
+                                # the last row of R goes through the padded buffer
+                                n = n - 1
+                                rb = &Rbuf[threadid(), 0]
+                                memcpy(rb, &R[N - 1, 0], <size_t> K * sizeof(float))
+                                gk_sum(kl, &P[N - 1, 0], rb, ldr, 1, d, K, op, Kp)
+                            gk_sum(kl, &P[s, 0], &R[s, 0], K, n, d, K, op, Kp)
                         else:
                             sgemm(&tN, &tT, &d, &K, &n, &one, <float*> &P[s, 0], &d, &R[s, 0], &K,
                                   &beta, target, &d)
-                    if k512:
+                    if hk:
                         for k in range(K):
                             for j in range(d):
                                 target[k * d + j] = op[j * Kp + k]
@@ -673,6 +690,11 @@ def run(const float[:, ::1] P, float[:, ::1] Z, float[:, ::1] R,
                             half_rows(rb, ldr, &Rh[s, 0], e - s, K)
                             rp = rb
                             lr = ldr
+                        elif kl == 1 and e == N:
+                            for i in range(e - s):
+                                memcpy(rb + <size_t> i * ldr, &R[s + i, 0], <size_t> K * sizeof(float))
+                            rp = rb
+                            lr = ldr
                         else:
                             rp = &R[s, 0]
                             lr = K
@@ -683,8 +705,8 @@ def run(const float[:, ::1] P, float[:, ::1] Z, float[:, ::1] R,
                             while r1 < e and lab[r1] == bb:
                                 r1 = r1 + 1
                             n = r1 - r0
-                            if k512:
-                                gk_apply(zb + <size_t> (r0 - s) * d, rp + <size_t> (r0 - s) * lr, lr,
+                            if hk:
+                                gk_apply(kl, zb + <size_t> (r0 - s) * d, rp + <size_t> (r0 - s) * lr, lr,
                                          n, d, K, &W[bb, 0, 0], d)
                             else:
                                 sgemm(&tN, &tN, &d, &n, &K, &neg1, &W[bb, 0, 0], &d,
@@ -707,8 +729,8 @@ def run(const float[:, ::1] P, float[:, ::1] Z, float[:, ::1] R,
                             if h16:
                                 float_to_half(&Zh[s, 0], zb, <size_t> n * d)
                                 half_to_float(zb, &Zh[s, 0], <size_t> n * d)
-                            if k512:
-                                gk_sum(zb, rp, lr, n, d, K, &Yacc[t, 0], Kp)
+                            if hk:
+                                gk_sum(kl, zb, rp, lr, n, d, K, &Yacc[t, 0], Kp)
                             else:
                                 sgemm(&tN, &tT, &d, &K, &n, &one, zb, &d, rp, &K,
                                       &one, &Yacc[t, 0], &d)

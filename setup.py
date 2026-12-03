@@ -42,7 +42,8 @@ wide = ['-mprefer-vector-width=512'] if not windows and not mac and \
 extensions = [
     Extension(f'eca_harmony.{name}', [f'eca_harmony/{name}.pyx'],
               include_dirs=[np.get_include(), 'eca_harmony'],
-              depends=['eca_harmony/gemm512.h', 'eca_harmony/gemm512_tile.inc'],
+              depends=['eca_harmony/gemm_kernels.h', 'eca_harmony/gemm_isa.inc',
+                       'eca_harmony/gemm_tile.inc'],
               define_macros=[('NPY_NO_DEPRECATED_API',
                               'NPY_1_17_API_VERSION')],
               extra_compile_args=compile_args + (wide if name == 'fast' else []),

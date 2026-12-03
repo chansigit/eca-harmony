@@ -84,14 +84,14 @@ methods to within seed-to-seed noise. On hypomap, for example, they are about
   slightly lower purity (0.970 against 0.979 for the others).
 - This card clocks down when warm; GPU times vary by about 10%.
 - The CPU times use the AVX-512 kernels (see "Why it is fast"), which this
-  machine has. With the BLAS instead, the same code takes 6-18% longer here.
+  machine has. With the BLAS instead, the same code takes 8-18% longer here.
 
 ## Install
 
 ```bash
 pip install .                         # CPU part: C++17 compiler, OpenMP, numpy, scipy, Cython>=3
 ECA_HARMONY_MARCH= pip install .      # portable build, not tuned to this CPU
-                                      # (still uses AVX-512 where the CPU has it)
+                                      # (still uses AVX-512 / AVX2 kernels where the CPU has them)
 
 CUDA_HOME=/usr/local/cuda eca_harmony/gpu/build.sh     # GPU part: CUDA toolkit (nvcc, cuBLAS, cuSOLVER)
 ```
@@ -174,12 +174,13 @@ change.
   original Harmony does).
 - **Centroids are updated after every block**, so an iteration needs 2
   clustering passes rather than 4.
-- **Hand-written matrix kernels (CPU).** On x86-64 Linux machines with
-  AVX-512, the three matrix products of the loop use kernels written for these
-  narrow shapes (`gemm512.h`): 1.1-1.5x faster than OpenBLAS on them, 6-18%
-  end to end. The choice is made at run time, so the same build runs
-  everywhere; other machines use the BLAS that SciPy ships, as before.
-  `ECA_HARMONY_KERNELS=blas` turns the kernels off.
+- **Hand-written matrix kernels (CPU).** On x86-64 Linux the three matrix
+  products of the loop use kernels written for these narrow shapes
+  (`gemm_kernels.h`) instead of the BLAS. With AVX-512 they are 1.1-1.5x
+  faster than OpenBLAS on these shapes, 8-18% end to end; with AVX2 only,
+  1.05-1.25x and 0-6% end to end. The choice is made at run time, so the same
+  build runs everywhere; other machines use the BLAS that SciPy ships.
+  `ECA_HARMONY_KERNELS=blas` (or `avx2`) overrides it.
 - **GPU**: the whole pipeline (ordering, k-means, clustering, correction) runs
   on the GPU, the matrix products use cuBLAS and the tensor cores, and the
   correction works in chunks to save memory.
@@ -191,9 +192,11 @@ change.
   GPU runs with the same seed differ by about 2e-5 (half) or 1e-7 (float32).
 - **One batch variable only.** To correct for several variables at once use
   rapids-singlecell or the original Harmony.
-- **Results differ in the last digits between machines with and without
-  AVX-512** (about 1e-5 relative in float32): same arithmetic, another order.
-  The kernels were only run on one Intel CPU (i9-10900X).
+- **Results differ in the last digits between machines with AVX-512, with
+  AVX2 only, and with neither** (about 1e-5 relative in float32): same
+  arithmetic, another order. The kernels were only run on one Intel CPU
+  (i9-10900X); the AVX2 figures come from that CPU with the build and
+  OpenBLAS restricted to Haswell instructions, not from an AVX2-only machine.
 - **Not bit-identical to brisc.** The difference is about that of another seed
   (random numbers, initialisation and the carried-over soft assignments
   differ).
