@@ -6,3 +6,4 @@ build/
 __pycache__/
 gpu/libharmony_gpu.so
 .pytest_cache/
+.ipynb_checkpoints/
