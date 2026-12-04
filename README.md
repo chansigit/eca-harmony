@@ -121,7 +121,13 @@ ECA_HARMONY_MARCH= pip install .      # portable build, not tuned to this CPU
                                       # (still uses AVX-512 / AVX2 kernels where the CPU has them)
 
 CUDA_HOME=/usr/local/cuda eca_harmony/gpu/build.sh     # GPU part: CUDA toolkit (nvcc, cuBLAS, cuSOLVER)
+ECA_HARMONY_CUDA_ARCH="80 90" eca_harmony/gpu/build.sh  # for other GPUs than this machine's (compute capability)
 ```
+
+`build.sh` compiles machine code for the GPUs it finds (via `nvidia-smi`), plus
+PTX that any GPU of compute capability 6.0 or later can run. A GPU without
+machine code of its own has the driver compile that PTX on first use: about
+6 s here, after which the driver caches the result in `~/.nv`.
 
 At run time the GPU part needs only NumPy; CuPy or PyTorch only if you pass or
 request their arrays.
