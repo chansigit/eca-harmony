@@ -80,6 +80,19 @@ def test_gpu_many_batches_and_odd_sizes():
     assert np.isfinite(Z).all() and Z.shape == PCs.shape
 
 
+def test_gpu_cluster_counts():
+    # the soft-assignment kernel has three paths: K a multiple of 4 up to 128
+    # (vector loads), any other K up to 128, and K above 128; each in float32
+    # and half storage. All of them give the CPU version's result.
+    from eca_harmony import eharmonize
+    from eca_harmony.gpu import half_precision_supported
+    PCs, batch, _ = make_data(seed=8)
+    for K in (36, 37, 137):
+        cpu = eharmonize(PCs, batch, num_clusters=K, num_threads=4)
+        for precision in ['float32'] + (['half'] if half_precision_supported() else []):
+            assert rel(harmonize_gpu(PCs, batch, num_clusters=K, precision=precision), cpu) < 1e-3
+
+
 def test_gpu_input_validation():
     PCs, batch, _ = make_data()
     bad = PCs.copy(); bad[5, 3] = np.nan

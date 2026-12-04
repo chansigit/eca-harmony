@@ -65,9 +65,22 @@ __global__ void k_tohalf(const float* x, __half* y, int n) {
     if (i < n) y[i] = __float2half(x[i]);
 }
 
+// Elements j and j + 1 of a row as float, and stores of them; with P as one
+// access (the row aligned to two elements), without just element j.
+template <bool P> __device__ inline float2 get2(const float* p) { return P ? *(const float2*)p : make_float2(*p, 0.f); }
+template <bool P> __device__ inline float2 get2(const __half* p) {
+    return P ? __half22float2(*(const __half2*)p) : make_float2(__half2float(*p), 0.f);
+}
+template <bool P> __device__ inline void put2(float* p, float x, float y) { if (P) *(float2*)p = make_float2(x, y); else *p = x; }
+template <bool P> __device__ inline void put2(__half* p, float x, float y) {
+    if (P) *(__half2*)p = __floats2half2_rn(x, y); else *p = __float2half(x);
+}
+
 // One warp per row: dst[didx[i]] = src[sidx[i]] (optionally L2-normalised).
-// An index of -1 marks a padding row (see "Layout").
-template <class S, class D>
+// An index of -1 marks a padding row (see "Layout"). With P (w even, both
+// arrays aligned to two elements) each lane moves pairs of elements: on rows
+// of 50 that is 15-20% faster.
+template <class S, class D, bool P>
 __global__ void k_rows(const S* src, const int* sidx, D* dst, const int* didx,
                        int n, int w, int normalize, int* bad) {
     long long t = (long long)blockIdx.x * blockDim.x + threadIdx.x;
@@ -75,22 +88,23 @@ __global__ void k_rows(const S* src, const int* sidx, D* dst, const int* didx,
     if (i >= n) return;
     if (didx && didx[i] < 0) return;           // a padding row: nowhere to go
     D* o = dst + (size_t)(didx ? didx[i] : i) * w;
+    const int j0 = P ? 2 * lane : lane, step = P ? 64 : 32;
     if (sidx && sidx[i] < 0) {                 // ... or nothing to fetch: zeros
-        for (int j = lane; j < w; j += 32) put(&o[j], 0.f);
+        for (int j = j0; j < w; j += step) put2<P>(&o[j], 0.f, 0.f);
         return;
     }
     const S* s = src + (size_t)(sidx ? sidx[i] : i) * w;
     float inv = 1.f;
     if (normalize) {
         float q = 0;
-        for (int j = lane; j < w; j += 32) { float v = tof(s[j]); q += v * v; }
+        for (int j = j0; j < w; j += step) { float2 v = get2<P>(&s[j]); q += v.x * v.x + v.y * v.y; }
         WSUM(q)
         // normalize == 1: the input, where a zero or non-finite row is an error;
         // 2: corrected rows, among them padding rows (zeros, which stay zeros)
         if (normalize == 1 && lane == 0 && !(q > 0.f && q < 3.0e38f)) *bad = 1;
         inv = q > 0.f ? rsqrtf(q) : 0.f;
     }
-    for (int j = lane; j < w; j += 32) put(&o[j], tof(s[j]) * inv);
+    for (int j = j0; j < w; j += step) { float2 v = get2<P>(&s[j]); put2<P>(&o[j], v.x * inv, v.y * inv); }
 }
 
 // dst[didx[i]] = half(src[i]), one warp per row.
@@ -127,19 +141,127 @@ __global__ void k_tsum(const float* Tt, const int* tbatch, float* W, int ntiles,
     atomicAdd(&W[(size_t)tbatch[tile] * Kd + x], Tt[(size_t)tile * Kd + x]);
 }
 
-// One warp per cell, a few cells per CUDA block (see sgrid). On entry R holds the dot
-// products z.y; on exit the soft assignments
-// R = softmax((2/sigma)(z.y - 1) + L[batch]). The exponents are taken relative
-// to the cell's largest one, so that the largest term is exp(0) and a row
-// cannot underflow to all zeros when sigma is small. Optionally writes the per-cell
-// k-means and entropy terms of the objective. Also accumulates the column
-// sums of the new R per (block of cells, batch) into O: the cells of a CUDA
-// block usually share one key (cells are sorted by batch inside a block of
-// cells), so they are summed in shared memory and flushed once. Padding rows
-// (lab -1) get zeros and count for nothing.
-template <class T>
+// The soft assignments of a block of cells. On entry R holds the dot products
+// z.y; on exit R = softmax((2/sigma)(z.y - 1) + L[batch]). The exponents are
+// taken relative to the cell's largest one, so that the largest term is exp(0)
+// and a row cannot underflow to all zeros when sigma is small. Optionally
+// writes the per-cell k-means and entropy terms of the objective. Also
+// accumulates the column sums of the new R (as stored: what is stored is what
+// is counted) per (block of cells, batch) into O. Padding rows (lab -1) get
+// zeros and count for nothing.
+//
+// K <= 128: one warp per cell, CPW consecutive cells per warp; lane l holds
+// elements 4l .. 4l+3 of the row, in registers. With VEC (K % 4 == 0) they are
+// one 8-byte access of a half row or 16 bytes of a float row. A warp keeps its
+// column sums in registers while its cells share one key (cells are sorted by
+// batch inside a block of cells) and adds them to O when the key changes; the
+// warps of a CUDA block merge theirs in shared memory at the end.
+template <bool VEC> __device__ inline void load4(const __half* p, int nv, float* v) {
+    if (VEC) {
+        if (nv == 0) return;
+        uint2 u = *(const uint2*)p;
+        float2 a = __half22float2(*(const __half2*)&u.x), b = __half22float2(*(const __half2*)&u.y);
+        v[0] = a.x; v[1] = a.y; v[2] = b.x; v[3] = b.y;
+    } else
+        for (int q = 0; q < 4; q++) if (q < nv) v[q] = __half2float(p[q]);
+}
+template <bool VEC> __device__ inline void load4(const float* p, int nv, float* v) {
+    if (VEC) {
+        if (nv == 0) return;
+        float4 u = *(const float4*)p; v[0] = u.x; v[1] = u.y; v[2] = u.z; v[3] = u.w;
+    } else
+        for (int q = 0; q < 4; q++) if (q < nv) v[q] = p[q];
+}
+// stores v[0 .. nv) and returns in r the values as stored
+template <bool VEC> __device__ inline void store4(__half* p, int nv, const float* v, float* r) {
+    if (VEC) {
+        if (nv == 0) return;
+        __half2 a = __floats2half2_rn(v[0], v[1]), b = __floats2half2_rn(v[2], v[3]);
+        uint2 u; u.x = *(unsigned*)&a; u.y = *(unsigned*)&b; *(uint2*)p = u;
+        float2 x = __half22float2(a), y = __half22float2(b); r[0] = x.x; r[1] = x.y; r[2] = y.x; r[3] = y.y;
+    } else
+        for (int q = 0; q < 4; q++) if (q < nv) { __half h = __float2half(v[q]); p[q] = h; r[q] = __half2float(h); }
+}
+template <bool VEC> __device__ inline void store4(float* p, int nv, const float* v, float* r) {
+    if (VEC) {
+        if (nv == 0) return;
+        *(float4*)p = make_float4(v[0], v[1], v[2], v[3]);
+    } else
+        for (int q = 0; q < 4; q++) if (q < nv) p[q] = v[q];
+    for (int q = 0; q < 4; q++) r[q] = v[q];
+}
+template <class T, bool VEC, int CPW>
 __global__ void k_softmax(T* R, const float* L, const int* lab, float* okm, float* oen,
                           float* O, int n, int K, int B, int bs, float c, int useL, int want) {
+    extern __shared__ float sh[];
+    const int W = blockDim.x >> 5, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int* shk = (int*)(sh + W * K);                        // each warp's last key
+    const int nv = max(0, min(4, K - 4 * lane));          // elements this lane holds
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+    int ck = -1;                                          // the key acc belongs to
+    const long long first = ((long long)blockIdx.x * W + w) * CPW;
+    #pragma unroll 1
+    for (int ci = 0; ci < CPW; ci++) {
+        if (first + ci >= n) break;
+        const int i = (int)(first + ci), li = lab[i];
+        T* r = R + (size_t)i * K + 4 * lane;
+        float d[4] = {0.f, 0.f, 0.f, 0.f}, l[4] = {0.f, 0.f, 0.f, 0.f}, st[4];
+        if (li < 0) {   // a padding row: all zeros
+            store4<VEC>(r, nv, d, st);
+            if (want && lane == 0) { okm[i] = 0.f; oen[i] = 0.f; }
+            continue;
+        }
+        load4<VEC>(r, nv, d);
+        if (useL) load4<VEC>(L + (size_t)li * K + 4 * lane, nv, l);
+        const int key = (i / bs) * B + li;
+        if (key != ck) {
+            if (ck >= 0)
+                for (int q = 0; q < 4; q++) if (q < nv) atomicAdd(&O[(size_t)ck * K + 4 * lane + q], acc[q]);
+            for (int q = 0; q < 4; q++) acc[q] = 0.f;
+            ck = key;
+        }
+        float a[4], m = -3.0e38f;
+        #pragma unroll
+        for (int q = 0; q < 4; q++) { a[q] = c * (d[q] - 1.f) + l[q]; if (q < nv) m = fmaxf(m, a[q]); }
+        WMAX(m)
+        float e[4], s = 0, km = 0, en = 0;
+        #pragma unroll
+        for (int q = 0; q < 4; q++) {
+            const float x = q < nv ? __expf(a[q] - m) : 0.f;
+            e[q] = x; s += x; km += x * (1.f - d[q]); en += x * (a[q] - m);
+        }
+        WSUM(s)
+        const float inv = 1.f / s;
+        #pragma unroll
+        for (int q = 0; q < 4; q++) e[q] *= inv;
+        store4<VEC>(r, nv, e, st);
+        for (int q = 0; q < 4; q++) if (q < nv) acc[q] += st[q];
+        if (want) {
+            WSUM(km) WSUM(en)
+            if (lane == 0) { okm[i] = km * inv; oen[i] = en * inv - __logf(s); }
+        }
+    }
+    for (int q = 0; q < 4; q++) if (q < nv) sh[w * K + 4 * lane + q] = acc[q];
+    if (lane == 0) shk[w] = ck;
+    __syncthreads();
+    for (int j = threadIdx.x; j < K; j += blockDim.x) {   // runs of equal keys over the warps
+        float run = 0.f; int rk = -1;
+        for (int u = 0; u < W; u++) {
+            const int k = shk[u];
+            if (k < 0) continue;
+            if (k != rk) { if (rk >= 0) atomicAdd(&O[(size_t)rk * K + j], run); run = 0.f; rk = k; }
+            run += sh[u * K + j];
+        }
+        if (rk >= 0) atomicAdd(&O[(size_t)rk * K + j], run);
+    }
+}
+
+// K > 128: one warp per cell, a few cells per CUDA block (see sgrid); the
+// column sums of the cells whose key is that of the block's first cell are
+// summed in shared memory and flushed once, the others go to O directly.
+template <class T>
+__global__ void k_softmax_wide(T* R, const float* L, const int* lab, float* okm, float* oen,
+                               float* O, int n, int K, int B, int bs, float c, int useL, int want) {
     extern __shared__ float sh[];
     for (int j = threadIdx.x; j < K; j += blockDim.x) sh[j] = 0;
     __syncthreads();
@@ -159,31 +281,16 @@ __global__ void k_softmax(T* R, const float* L, const int* lab, float* okm, floa
         float s = 0, km = 0, en = 0, inv, m = -3.0e38f;
         for (int j = lane; j < K; j += 32) m = fmaxf(m, c * (tof(r[j]) - 1.f) + (useL ? l[j] : 0.f));
         WMAX(m)
-        if (K <= 128) {  // at most 4 elements per lane: keep them in registers
-            float e[4]; int q = 0;
-            for (int j = lane; j < K; j += 32, q++) {
-                float d = tof(r[j]), a = c * (d - 1.f) + (useL ? l[j] : 0.f) - m, x = __expf(a);
-                e[q] = x; s += x; km += x * (1.f - d); en += x * a;
-            }
-            WSUM(s)
-            inv = 1.f / s; q = 0;
-            for (int j = lane; j < K; j += 32, q++) {
-                put(&r[j], e[q] * inv);
-                float v = tof(r[j]);  // what is stored is what is counted
-                if (key == key0) atomicAdd(&sh[j], v); else atomicAdd(&og[j], v);
-            }
-        } else {
-            for (int j = lane; j < K; j += 32) {
-                float d = tof(r[j]), a = c * (d - 1.f) + (useL ? l[j] : 0.f) - m, x = __expf(a);
-                put(&r[j], x); s += x; km += x * (1.f - d); en += x * a;
-            }
-            WSUM(s)
-            inv = 1.f / s;
-            for (int j = lane; j < K; j += 32) {
-                put(&r[j], tof(r[j]) * inv);
-                float v = tof(r[j]);
-                if (key == key0) atomicAdd(&sh[j], v); else atomicAdd(&og[j], v);
-            }
+        for (int j = lane; j < K; j += 32) {
+            float d = tof(r[j]), a = c * (d - 1.f) + (useL ? l[j] : 0.f) - m, x = __expf(a);
+            put(&r[j], x); s += x; km += x * (1.f - d); en += x * a;
+        }
+        WSUM(s)
+        inv = 1.f / s;
+        for (int j = lane; j < K; j += 32) {
+            put(&r[j], tof(r[j]) * inv);
+            float v = tof(r[j]);
+            if (key == key0) atomicAdd(&sh[j], v); else atomicAdd(&og[j], v);
         }
         if (want) {
             WSUM(km) WSUM(en)
@@ -729,10 +836,13 @@ inline double now() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 inline dim3 wgrid(long long n) { return dim3((unsigned)((n * 32 + 255) / 256)); }  // warp per row, 256 threads
-// k_softmax: SOFTMAX_THREADS / 32 cells per block. With 8 cells the kernel is 30%
+// k_softmax: 8 warps per CUDA block, 4 cells per warp. On a block of hypomap's
+// (38438 cells, K = 100, half) it takes 30 us; reading and writing R once takes
+// 22 us. (One warp per cell with the column sums in shared memory: 79 us.)
+const int SOFTMAX_THREADS = 256, SOFTMAX_CPW = 4;
+// k_softmax_wide: SOFTMAX_THREADS / 32 cells per block. With 8 cells the kernel is 30%
 // faster than with 32 (2.5 -> 1.7 ms per million cells; 4 cells: 2.3 ms): fewer
 // warps contend for the block's column sums in shared memory.
-const int SOFTMAX_THREADS = 256;
 inline dim3 sgrid(long long n) { return dim3((unsigned)((n * 32 + SOFTMAX_THREADS - 1) / SOFTMAX_THREADS)); }
 inline dim3 tgrid(long long n) { return dim3((unsigned)((n + 127) / 128)); }       // thread per item, 128 threads
 
@@ -759,7 +869,10 @@ inline int gemm_rtx(const void* Rb, const void* Xb, int n, float* out) {
 // row-copy launchers for the four (source, destination) element types
 template <class S, class D>
 inline void rows(const S* src, const int* si, D* dst, const int* di, int n, int w, int normalize) {
-    k_rows<S, D><<<wgrid(n), 256>>>(src, si, dst, di, n, w, normalize, G.bad);
+    if (w % 2 == 0 && (uintptr_t)src % (2 * sizeof(S)) == 0 && (uintptr_t)dst % (2 * sizeof(D)) == 0)
+        k_rows<S, D, true><<<wgrid(n), 256>>>(src, si, dst, di, n, w, normalize, G.bad);
+    else
+        k_rows<S, D, false><<<wgrid(n), 256>>>(src, si, dst, di, n, w, normalize, G.bad);
 }
 template <class S>
 inline void rows_to(int h16, const S* src, const int* si, void* dst, const int* di, int n, int w, int normalize) {
@@ -773,8 +886,20 @@ inline void rows_from(int h16, const void* src, const int* si, D* dst, const int
 }
 inline void softmax(void* R, const float* L, const int* lab, float* okm, float* oen, float* O, int n, int K,
                     int B, int bs, float c, int useL, int want) {
-    if (G.h16) k_softmax<__half><<<sgrid(n), SOFTMAX_THREADS, K * sizeof(float)>>>((__half*)R, L, lab, okm, oen, O, n, K, B, bs, c, useL, want);
-    else k_softmax<float><<<sgrid(n), SOFTMAX_THREADS, K * sizeof(float)>>>((float*)R, L, lab, okm, oen, O, n, K, B, bs, c, useL, want);
+    if (K > 128) {
+        if (G.h16) k_softmax_wide<__half><<<sgrid(n), SOFTMAX_THREADS, K * sizeof(float)>>>((__half*)R, L, lab, okm, oen, O, n, K, B, bs, c, useL, want);
+        else k_softmax_wide<float><<<sgrid(n), SOFTMAX_THREADS, K * sizeof(float)>>>((float*)R, L, lab, okm, oen, O, n, K, B, bs, c, useL, want);
+        return;
+    }
+    const int W = SOFTMAX_THREADS / 32, cells = W * SOFTMAX_CPW;
+    const dim3 g((unsigned)((n + cells - 1) / cells));
+    const size_t shm = (size_t)W * (K * sizeof(float) + sizeof(int));
+#define SOFTMAX_ARGS L, lab, okm, oen, O, n, K, B, bs, c, useL, want
+    if (G.h16 && K % 4 == 0) k_softmax<__half, true, SOFTMAX_CPW><<<g, SOFTMAX_THREADS, shm>>>((__half*)R, SOFTMAX_ARGS);
+    else if (G.h16) k_softmax<__half, false, SOFTMAX_CPW><<<g, SOFTMAX_THREADS, shm>>>((__half*)R, SOFTMAX_ARGS);
+    else if (K % 4 == 0) k_softmax<float, true, SOFTMAX_CPW><<<g, SOFTMAX_THREADS, shm>>>((float*)R, SOFTMAX_ARGS);
+    else k_softmax<float, false, SOFTMAX_CPW><<<g, SOFTMAX_THREADS, shm>>>((float*)R, SOFTMAX_ARGS);
+#undef SOFTMAX_ARGS
 }
 
 // 1 if half-precision storage is usable on the current device: tensor cores

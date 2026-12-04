@@ -190,7 +190,7 @@ GK_T static void GK_DRV(softmax)(float* R, long ld, long n, int K, const float* 
     const GK_MASK tail = GK_TAIL(K - (nv - 1) * GK_W);
     const GK_VEC cv = GK_VSET1(c), low = GK_VSET1(-1e30f);
     double kms = 0, ens = 0;
-    float mxs[GK_SG], nrs[GK_SG], kss[GK_SG], ess[GK_SG];
+    float mxs[GK_SG], nrs[GK_SG], invs[GK_SG], kss[GK_SG], ess[GK_SG];
     GK_FLUSH_ON
     for (long i0 = 0; i0 < n; i0 += GK_SG) {
         const int g = (int) (n - i0 < GK_SG ? n - i0 : GK_SG);
@@ -224,17 +224,20 @@ GK_T static void GK_DRV(softmax)(float* R, long ld, long n, int K, const float* 
             kss[i] = GK_HSUM(ks);
             ess[i] = GK_HSUM(es);
         }
-        for (int i = 0; i < g; i++) {           // normalise; column sums
-            float* r = R + (i0 + i) * ld;
-            const float inv = 1 / nrs[i];
-            const GK_VEC iv = GK_VSET1(inv);
-            for (int v = 0; v < nv; v++) {
-                const GK_VEC x = GK_VMUL(GK_VLOAD(r + GK_W * v), iv);
-                GK_VSTORE(r + GK_W * v, x);
-                GK_VSTORE(counts + GK_W * v, GK_VADD(GK_VLOAD(counts + GK_W * v), x));
+        for (int i = 0; i < g; i++) invs[i] = 1 / nrs[i];
+        for (int v = 0; v < nv; v++) {          // normalise; column sums (in a register over the group)
+            GK_VEC cs = GK_VLOAD(counts + GK_W * v);
+            for (int i = 0; i < g; i++) {
+                float* r = R + (i0 + i) * ld + GK_W * v;
+                const GK_VEC x = GK_VMUL(GK_VLOAD(r), GK_VSET1(invs[i]));
+                GK_VSTORE(r, x);
+                cs = GK_VADD(cs, x);
             }
-            kms += kss[i] * inv * cinv;
-            ens += ess[i] * inv - __builtin_logf(nrs[i]);
+            GK_VSTORE(counts + GK_W * v, cs);
+        }
+        for (int i = 0; i < g; i++) {
+            kms += kss[i] * invs[i] * cinv;
+            ens += ess[i] * invs[i] - __builtin_logf(nrs[i]);
         }
     }
     GK_FLUSH_OFF

@@ -27,11 +27,11 @@ i9-10900X (10 cores) and an RTX 3090 (24 GB).
 
 | dataset | cells | batches | harmonypy 2.1 | brisc | **eca (CPU)** | **eca (GPU)** | rapids-singlecell 0.18 |
 |---|---|---|---|---|---|---|---|
-| dkd | 39k | 11 | 0.81 s | 173 ms | **27 ms** | **6.1 ms** | 94 ms |
-| gtex_v9 | 208k | 53 | 1.68 s | 550 ms | **94 ms** | **16.1 ms** | 299 ms |
-| hypomap | 384k | 29 | 3.75 s | 860 ms | **140 ms** | **23.2 ms** | 442 ms |
-| immune_cell_atlas | 325k | 12 | 2.53 s | 513 ms | **100 ms** | **16.4 ms** | 352 ms |
-| mouse_pancreas_atlas | 291k | 56 | 3.93 s | 503 ms | **121 ms** | **19.2 ms** | 342 ms |
+| dkd | 39k | 11 | 0.81 s | 173 ms | **26 ms** | **5.7 ms** | 94 ms |
+| gtex_v9 | 208k | 53 | 1.68 s | 550 ms | **89 ms** | **13.8 ms** | 299 ms |
+| hypomap | 384k | 29 | 3.75 s | 860 ms | **137 ms** | **19.4 ms** | 442 ms |
+| immune_cell_atlas | 325k | 12 | 2.53 s | 513 ms | **99 ms** | **13.8 ms** | 352 ms |
+| mouse_pancreas_atlas | 291k | 56 | 3.93 s | 503 ms | **116 ms** | **16.2 ms** | 342 ms |
 
 ### Real data: peak memory (input not counted)
 
@@ -52,11 +52,11 @@ likewise includes the result array.
 
 | cells | brisc | **eca (CPU)** | **eca (GPU)** | rapids-singlecell |
 |---|---|---|---|---|
-| 1M | 2.72 s | **0.35 s** | **0.07 s** | 0.77 s |
-| 10M | 25.1 s | **3.4 s** | **0.48 s** | 3.46 s |
-| 24M | | | **1.4 s** | |
-| 40M | | | **2.1 s** | |
-| 64M | | | **3.3 s** | |
+| 1M | 2.72 s | **0.35 s** | **0.06 s** | 0.77 s |
+| 10M | 25.1 s | **3.3 s** | **0.38 s** | 3.46 s |
+| 24M | | | **1.2 s** | |
+| 40M | | | **1.8 s** | |
+| 64M | | | **2.8 s** | |
 
 A 24 GB card takes up to 64M cells (corrected in place on the GPU, 21.8 GB in
 use; 40M cells take 13.9 GB).
@@ -85,7 +85,7 @@ within 0.007 of the CPU version's.
 ### How these were measured
 
 - Time is the best of the calls after the first one in a process; one process
-  per run, never two at once. The first GPU call takes about 0.24 s more
+  per run, never two at once. The first GPU call takes about 0.16 s more
   (CUDA start-up).
 - The GPU methods take and return CuPy arrays (rapids-singlecell only accepts
   GPU arrays), so host-to-GPU transfer is not included.
@@ -196,7 +196,7 @@ in float32, and the output is computed from the float32 input.
 
 | | CPU | GPU |
 |---|---|---|
-| speed | same as float32 (within 3%) | 27-34% faster |
+| speed | same as float32 (within 3%) | 31-34% less time (dkd: 16%) |
 | working memory per cell (50 PCs, 100 clusters) | 208 bytes (float32: 408) | about 160 bytes (float32: 300) |
 | needs | F16C (any x86-64 with AVX2) | tensor cores (RTX 20 series and later) |
 
@@ -245,8 +245,12 @@ integration metrics do not change.
   on the GPU and the matrix products use cuBLAS and the tensor cores. The
   block order is laid out so that every 128 rows hold cells of one batch,
   which turns the per-batch products of the correction into one batched call
-  for all the batches of a block. The softmax kernel runs 8 cells per CUDA
-  block, which is 30% faster than 32.
+  for all the batches of a block. The softmax kernel gives a cell one warp
+  and keeps its 100 values in registers, four per thread (one 8-byte load in
+  half precision). The per-cluster sums also stay in registers across a warp's
+  cells of one batch. Before, each thread loaded single values and added every
+  cell into the sums in shared memory. The new kernel is 2.6 times as fast,
+  and a whole hypomap run takes 18% less time.
 
 ## Things to know
 

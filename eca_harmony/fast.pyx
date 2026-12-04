@@ -791,7 +791,7 @@ def run(PCs, const float[:, ::1] P, const unsigned short[:, ::1] Ph,
     cdef int asz = d * Kp
     cdef float c = <float> 2 / sigma, cinv = sigma / 2
     cdef int i, j, k, b, q, q2, t, s, e, n, m, s0, e0, nch, nq, ci, it = 0, npass, \
-        conv = 0, final = 0, ch, r0, r1, bb, cur, slot, last, tpass, ndone
+        conv = 0, final = 0, ch, chs, r0, r1, bb, cur, slot, last, tpass, ndone
     cdef float norm, inv, a, x, ks, es, kms, ens, tot, lam, f, o, ex, cs_k, mx
     cdef double obj = 0, prev = 0, tl = omp_get_wtime(), tn
     cdef float* r
@@ -896,7 +896,14 @@ def run(PCs, const float[:, ::1] P, const unsigned short[:, ::1] Ph,
                 for q in range(nq):
                     s0 = q * bs
                     e0 = min(N, s0 + bs)
+                    # the block in chunks of at most CH cells, all of one size but
+                    # the last, and as many for every thread as the block allows
+                    # (151 chunks of 256 cells for 10 threads: one thread takes
+                    # 16, and the other nine wait for it)
                     nch = (e0 - s0 + CH - 1) / CH
+                    nch = (nch + T - 1) / T * T
+                    chs = (e0 - s0 + nch - 1) / nch
+                    nch = (e0 - s0 + chs - 1) / chs
                     if it > 0:
                         # log diversity penalty for this block, from the counts
                         # without the block's own cells
@@ -928,8 +935,8 @@ def run(PCs, const float[:, ::1] P, const unsigned short[:, ::1] Ph,
                         z2 = &Z2buf[t, 0]
                         pb = &Pbuf[t, 0]
                         for ch in prange(nch, schedule='static'):
-                            s = s0 + ch * CH
-                            e = min(e0, s + CH)
+                            s = s0 + ch * chs
+                            e = min(e0, s + chs)
                             n = e - s
                             if h16:
                                 half_to_float(zb, &Zh[s, 0], <size_t> n * d)
