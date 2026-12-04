@@ -81,16 +81,21 @@ def test_gpu_many_batches_and_odd_sizes():
 
 
 def test_gpu_cluster_counts():
-    # the soft-assignment kernel has three paths: K a multiple of 4 up to 128
-    # (vector loads), any other K up to 128, and K above 128; each in float32
-    # and half storage. All of them give the CPU version's result.
+    # The soft assignments take one of several paths. In half precision on
+    # compute capability 7.5 and later, with K and the number of PCs up to 128,
+    # one kernel takes the products as well (its rows of PCs copied by word for
+    # an even number up to 64, by word in a loop above that, by half for an odd
+    # number). Otherwise the product comes first, then the softmax kernel: K a
+    # multiple of 4 up to 128 (vector loads), any other K up to 128, K above
+    # 128. All of them give the CPU version's result.
     from eca_harmony import eharmonize
     from eca_harmony.gpu import half_precision_supported
-    PCs, batch, _ = make_data(seed=8)
-    for K in (36, 37, 137):
-        cpu = eharmonize(PCs, batch, num_clusters=K, num_threads=4)
-        for precision in ['float32'] + (['half'] if half_precision_supported() else []):
-            assert rel(harmonize_gpu(PCs, batch, num_clusters=K, precision=precision), cpu) < 1e-3
+    for d, Ks in ((20, (36, 37, 137)), (31, (36,)), (70, (37,))):
+        PCs, batch, _ = make_data(seed=8, n_pcs=d)
+        for K in Ks:
+            cpu = eharmonize(PCs, batch, num_clusters=K, num_threads=4)
+            for precision in ['float32'] + (['half'] if half_precision_supported() else []):
+                assert rel(harmonize_gpu(PCs, batch, num_clusters=K, precision=precision), cpu) < 1e-3
 
 
 def test_gpu_input_validation():

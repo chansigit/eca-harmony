@@ -302,6 +302,310 @@ __global__ void k_softmax_wide(T* R, const float* L, const int* lab, float* okm,
         for (int j = threadIdx.x; j < K; j += blockDim.x) atomicAdd(&O[(size_t)key0 * K + j], sh[j]);
 }
 
+// One tensor-core product of a 16 x 16 tile of A (row-major, half) and a 16 x 8
+// tile of B (column-major, half) added to a 16 x 8 tile of C (float). Lane l
+// holds, with g = l / 4 and t = l % 4: a = rows g, g + 8 x columns 2t, 2t + 1
+// (a[0], a[1]) and 2t + 8, 2t + 9 (a[2], a[3]); b = rows 2t, 2t + 1 (b[0]) and
+// 2t + 8, 2t + 9 (b[1]) x column g; c = rows g (c[0], c[1]), g + 8 (c[2], c[3])
+// x columns 2t, 2t + 1. Compute capability 7.5 does it as two 16 x 8 x 8 products.
+__device__ inline void mma16816(float* c, const unsigned* a, const unsigned* b) {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#elif __CUDA_ARCH__ >= 750
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(b[0]));
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[2]), "r"(a[3]), "r"(b[1]));
+#endif
+}
+// the same with columns 2t, 2t + 1 of A and rows 2t, 2t + 1 of B only (k = 8)
+__device__ inline void mma1688(float* c, unsigned a0, unsigned a1, unsigned b0) {
+#if __CUDA_ARCH__ >= 750
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a0), "r"(a1), "r"(b0));
+#endif
+}
+
+// k_softmax with the dot products taken here: on exit R = softmax((2/sigma)
+// (Z Y^T - 1) + L[batch]), with the same per-cell terms and column sums. Half
+// storage, 8 (NT - 1) < K <= 8 NT <= 128, d <= FUSED_DMAX; compute capability
+// 7.5 or later (see fused_ok). The products stay in float (the separate product rounds them to
+// half before the softmax).
+//
+// Each warp takes a run of tiles of 16 consecutive cells (the CUDA blocks
+// split the cells into consecutive runs, and the warps of a block split its
+// run likewise). Per tile it copies the tile's rows of Z to shared memory,
+// takes the 16 x K products with Y (staged in shared memory as half, once per
+// CUDA block) on the tensor cores, and does the softmax on them where they
+// are, in registers: lane (g, t) holds rows g and g + 8, columns 8j + 2t and
+// 8j + 2t + 1 of every 8-column tile j, so a row is spread over four lanes.
+// The rows of R go out through shared memory (in the space Z had), in 16-byte
+// stores; from there the warp also adds them up per column, as k_softmax does
+// (in registers while the key stays the same, a lane per two or four columns).
+template <int NT>
+__global__ void __launch_bounds__(512, 1)
+k_dotsoftmax(const __half* Z, const float* Y, __half* R, const float* L, const int* lab, float* okm, float* oen,
+             float* O, int n, int d, int K, int B, int bs, float c, int useL, int want) {
+#if __CUDA_ARCH__ >= 750   // (for the PTX of older devices, which never run it, an empty kernel)
+    extern __shared__ __align__(16) unsigned smw[];
+    const int W = blockDim.x >> 5, w = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+    const int ks = (d + 15) >> 4, dw = 8 * ks + 4;        // k-steps; words per staged row (conflict-free)
+    const int tw = (max(16 * dw, 8 * K) + 3) & ~3;          // words of a warp's staging area
+    unsigned* sy = smw;                                     // Y: 8 NT rows of dw words
+    unsigned* sz = sy + 8 * NT * dw + w * tw;               // this warp's Z tile, then R tile
+    float* sc = (float*)(smw + 8 * NT * dw + W * tw);       // per warp: column sums ...
+    int* shk = (int*)(sc + W * K);                          // ... and their key
+    const int tiles = (n + 15) >> 4;
+    const long long nw = (long long)gridDim.x * W, gw = (long long)blockIdx.x * W + w;
+    const int tb = (int)(gw * tiles / nw), te = (int)((gw + 1) * tiles / nw);
+    // The rows of Z: with d even and at most 64 (a word, two halves, per lane
+    // and row), the next tile's are fetched into registers while the warp is
+    // busy with the current one (the first while Y is staged).
+    const bool zreg = (d & 1) == 0 && d <= 64;
+    unsigned zr[16];
+    auto fetch = [&](int tile) {
+        const int i0 = tile * 16, nr = min(16, n - i0), hd = d >> 1;
+        const unsigned* src = (const unsigned*)(Z + (size_t)i0 * d);
+        #pragma unroll
+        for (int r = 0; r < 16; r++) zr[r] = r < nr && lane < hd ? src[r * hd + lane] : 0u;
+    };
+    if (zreg && tb < te) fetch(tb);
+    // Y as half, zero-padded; four rows at a time per warp, three words per lane (dw <= 68)
+    for (int r0 = 4 * w; r0 < 8 * NT; r0 += 4 * W) {
+        float v[4][3][2];
+        #pragma unroll
+        for (int u = 0; u < 4; u++)
+            #pragma unroll
+            for (int q = 0; q < 3; q++)
+                #pragma unroll
+                for (int e = 0; e < 2; e++) {
+                    const int r = r0 + u, k = 2 * (lane + 32 * q) + e;
+                    v[u][q][e] = r < K && k < d ? Y[(size_t)r * d + k] : 0.f;
+                }
+        #pragma unroll
+        for (int u = 0; u < 4; u++)
+            #pragma unroll
+            for (int q = 0; q < 3; q++) {
+                const int r = r0 + u, x = lane + 32 * q;
+                if (r < 8 * NT && x < dw) {
+                    __half2 h = __floats2half2_rn(v[u][q][0], v[u][q][1]);
+                    sy[r * dw + x] = *(unsigned*)&h;
+                }
+            }
+    }
+    __syncthreads();
+
+    // column sums: lane's columns 2 lane + {0, 1, 64, 65} (K even) or lane + {0, 32, 64, 96}
+    const bool ev = (K & 1) == 0;
+    int col4[4];
+    #pragma unroll
+    for (int q = 0; q < 4; q++) col4[q] = ev ? 2 * lane + (q & 1) + 64 * (q >> 1) : lane + 32 * q;
+    float cs[4] = {0.f, 0.f, 0.f, 0.f};
+    int ck = -1;                                            // the key cs belongs to (the same in all lanes)
+    auto flush = [&]() {
+        if (ck >= 0)
+            #pragma unroll
+            for (int q = 0; q < 4; q++) if (col4[q] < K) atomicAdd(&O[(size_t)ck * K + col4[q]], cs[q]);
+        cs[0] = cs[1] = cs[2] = cs[3] = 0.f;
+    };
+    for (int tile = tb; tile < te; tile++) {
+        const int i0 = tile * 16, nr = min(16, n - i0);
+        const int li0 = g < nr ? lab[i0 + g] : -1, li1 = g + 8 < nr ? lab[i0 + g + 8] : -1;
+        // the keys of the rows, row r's in lane r (for the column sums)
+        const int ir = i0 + (lane & 15), lr = (lane & 15) < nr ? lab[ir] : -1;
+        const int kr = lr >= 0 ? (ir / bs) * B + lr : -1;
+        // the tile's rows of Z (consecutive in memory), rows past n as zeros
+        if (zreg) {
+            if (lane < (d >> 1))
+                #pragma unroll
+                for (int r = 0; r < 16; r++) sz[r * dw + lane] = zr[r];
+            if (tile + 1 < te) fetch(tile + 1);
+        } else if ((d & 1) == 0) {
+            const unsigned* src = (const unsigned*)(Z + (size_t)i0 * d);
+            const int hd = d >> 1;
+            for (int k = lane; k < hd; k += 32) {
+                unsigned v[16];
+                #pragma unroll
+                for (int r = 0; r < 16; r++) v[r] = r < nr ? src[r * hd + k] : 0u;
+                #pragma unroll
+                for (int r = 0; r < 16; r++) sz[r * dw + k] = v[r];
+            }
+        } else {
+            const unsigned short* src = (const unsigned short*)(Z + (size_t)i0 * d);
+            unsigned short* s16 = (unsigned short*)sz;
+            for (int k = lane; k < d; k += 32)
+                for (int r = 0; r < 16; r++) s16[2 * r * dw + k] = r < nr ? src[r * d + k] : (unsigned short)0;
+        }
+        __syncwarp();
+        float acc[NT][4];
+        #pragma unroll
+        for (int j = 0; j < NT; j++) acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.f;
+        // k-steps of 16 columns of Z, the last of 8 if that is enough
+        const int k8 = d - 16 * (ks - 1) <= 8;
+        for (int s = 0; s < ks; s++) {
+            const unsigned* za = sz + 8 * s + t;
+            unsigned a[4] = {za[g * dw], za[(g + 8) * dw], za[g * dw + 4], za[(g + 8) * dw + 4]};
+            if (s == ks - 1) {   // columns from d on are not Z's (Y is zero there, this is for NaN)
+                const int k0 = 16 * s + 2 * t;
+                const unsigned m0 = k0 >= d ? 0u : k0 + 1 >= d ? 0xffffu : ~0u;
+                const unsigned m1 = k0 + 8 >= d ? 0u : k0 + 9 >= d ? 0xffffu : ~0u;
+                a[0] &= m0; a[1] &= m0; a[2] &= m1; a[3] &= m1;
+            }
+            const unsigned* yb = sy + g * dw + 8 * s + t;
+            if (s == ks - 1 && k8) {
+                #pragma unroll
+                for (int j = 0; j < NT; j++) mma1688(acc[j], a[0], a[1], yb[8 * j * dw]);
+            } else {
+                #pragma unroll
+                for (int j = 0; j < NT; j++) {
+                    const unsigned b[2] = {yb[8 * j * dw], yb[8 * j * dw + 4]};
+                    mma16816(acc[j], a, b);
+                }
+            }
+        }
+        __syncwarp();   // all of Z read: the space takes R now
+
+        // the softmax of rows g (h = 0) and g + 8 (h = 1), in base 2: with
+        // a2 = log2(e) a, exp(a - m) = 2^(a2 - m2). Only the last column tile
+        // can have columns from K on (they get a2 = -inf, so 2^.. = 0).
+        __half* sr = (__half*)sz;
+        const float LOG2E = 1.4426950408889634f, cl = c * LOG2E;
+        #pragma unroll
+        for (int h = 0; h < 2; h++) {
+            const int r = g + 8 * h, i = i0 + r;
+            const int li = h ? li1 : li0;
+            float a2[NT][2];   // first the row's penalty terms (any row's for a padding row: it ends as zeros)
+            if (useL) {
+                const float* l = L + (size_t)max(li, 0) * K;
+                #pragma unroll
+                for (int j = 0; j < NT; j++)
+                    #pragma unroll
+                    for (int e = 0; e < 2; e++) a2[j][e] = l[j < NT - 1 ? 8 * j + 2 * t + e : min(8 * j + 2 * t + e, K - 1)];
+            } else {
+                #pragma unroll
+                for (int j = 0; j < NT; j++) a2[j][0] = a2[j][1] = 0.f;
+            }
+            float m0 = -3.0e38f, m1 = -3.0e38f;
+            #pragma unroll
+            for (int j = 0; j < NT; j++)
+                #pragma unroll
+                for (int e = 0; e < 2; e++) {
+                    float v = fmaf(cl, acc[j][2 * h + e], fmaf(a2[j][e], LOG2E, -cl));
+                    if (j == NT - 1 && 8 * j + 2 * t + e >= K) v = -INFINITY;
+                    a2[j][e] = v;
+                    if (e) m1 = fmaxf(m1, v); else m0 = fmaxf(m0, v);
+                }
+            float m = fmaxf(m0, m1);
+            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
+            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
+            // s = sum x, kd = sum x d, en = sum x (a2 - m2), x = 2^(a2 - m2)
+            float s2[2] = {0.f, 0.f}, kd2[2] = {0.f, 0.f}, en2[2] = {0.f, 0.f};
+            #pragma unroll
+            for (int j = 0; j < NT; j++)
+                #pragma unroll
+                for (int e = 0; e < 2; e++) {
+                    const float y = a2[j][e] - m;
+                    float x;
+                    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(x) : "f"(y));
+                    s2[e] += x; kd2[e] = fmaf(x, acc[j][2 * h + e], kd2[e]);
+                    en2[e] = fmaf(x, j == NT - 1 && 8 * j + 2 * t + e >= K ? 0.f : y, en2[e]);
+                    acc[j][2 * h + e] = x;
+                }
+            float s = s2[0] + s2[1], kd = kd2[0] + kd2[1], en = en2[0] + en2[1];
+            #pragma unroll
+            for (int o = 1; o <= 2; o <<= 1) {
+                s += __shfl_xor_sync(0xffffffffu, s, o);
+                kd += __shfl_xor_sync(0xffffffffu, kd, o);
+                en += __shfl_xor_sync(0xffffffffu, en, o);
+            }
+            const float inv = li >= 0 ? __fdividef(1.f, s) : 0.f;   // s >= 1; a padding row: zeros
+            if (r < nr && want && t == 0) {
+                okm[i] = li >= 0 ? 1.f - kd * inv : 0.f;
+                oen[i] = li >= 0 ? (en * inv - __log2f(s)) * 0.6931471805599453f : 0.f;
+            }
+            if (ev) {
+                #pragma unroll
+                for (int j = 0; j < NT; j++) {
+                    const int col = 8 * j + 2 * t;
+                    if (j < NT - 1 || col < K)
+                        *(__half2*)&sr[r * K + col] = __floats2half2_rn(acc[j][2 * h] * inv, acc[j][2 * h + 1] * inv);
+                }
+            } else {
+                #pragma unroll
+                for (int j = 0; j < NT; j++)
+                    #pragma unroll
+                    for (int e = 0; e < 2; e++) {
+                        const int col = 8 * j + 2 * t + e;
+                        if (j < NT - 1 || col < K) sr[r * K + col] = __float2half(acc[j][2 * h + e] * inv);
+                    }
+            }
+        }
+        __syncwarp();
+        {   // the tile of R: nr K consecutive halves, at a multiple of 16 K halves (32 bytes)
+            const int nh = nr * K, n16 = nh >> 3;
+            const uint4* s4 = (const uint4*)sr;
+            uint4* d4 = (uint4*)(R + (size_t)i0 * K);
+            for (int x = lane; x < n16; x += 32) d4[x] = s4[x];
+            for (int x = 8 * n16 + lane; x < nh; x += 32) R[(size_t)i0 * K + x] = sr[x];
+        }
+        {   // its column sums (rows past n and padding rows are zeros in sr)
+            const unsigned valid = __ballot_sync(0xffffffffu, kr >= 0) & 0xffffu;
+            const int k0 = valid ? __shfl_sync(0xffffffffu, kr, __ffs(valid) - 1) : -1;
+            if (__all_sync(0xffffffffu, kr < 0 || kr == k0)) {   // one key (or none): all 16 rows at once
+                if (k0 >= 0) {
+                    if (k0 != ck) { flush(); ck = k0; }
+                    float p[4] = {0.f, 0.f, 0.f, 0.f};
+                    if (ev) {
+                        #pragma unroll
+                        for (int r = 0; r < 16; r++)
+                            #pragma unroll
+                            for (int q = 0; q < 4; q += 2)
+                                if (col4[q] < K) {
+                                    const float2 f = __half22float2(*(const __half2*)&sr[r * K + col4[q]]);
+                                    p[q] += f.x; p[q + 1] += f.y;
+                                }
+                    } else {
+                        #pragma unroll
+                        for (int r = 0; r < 16; r++)
+                            #pragma unroll
+                            for (int q = 0; q < 4; q++) if (col4[q] < K) p[q] += __half2float(sr[r * K + col4[q]]);
+                    }
+                    #pragma unroll
+                    for (int q = 0; q < 4; q++) cs[q] += p[q];
+                }
+            } else {
+                for (int r = 0; r < nr; r++) {
+                    const int key = __shfl_sync(0xffffffffu, kr, r);
+                    if (key < 0) continue;
+                    if (key != ck) { flush(); ck = key; }
+                    #pragma unroll
+                    for (int q = 0; q < 4; q++) if (col4[q] < K) cs[q] += __half2float(sr[r * K + col4[q]]);
+                }
+            }
+        }
+        __syncwarp();
+    }
+
+    // the warps' column sums, over the CUDA block
+    #pragma unroll
+    for (int q = 0; q < 4; q++) if (col4[q] < K) sc[w * K + col4[q]] = cs[q];
+    if (lane == 0) shk[w] = ck;
+    __syncthreads();
+    for (int j = threadIdx.x; j < K; j += blockDim.x) {   // runs of equal keys over the warps
+        float run = 0.f; int rk = -1;
+        for (int u = 0; u < W; u++) {
+            const int k = shk[u];
+            if (k < 0) continue;
+            if (k != rk) { if (rk >= 0) atomicAdd(&O[(size_t)rk * K + j], run); run = 0.f; rk = k; }
+            run += sc[u * K + j];
+        }
+        if (rk >= 0) atomicAdd(&O[(size_t)rk * K + j], run);
+    }
+#endif
+}
+
 // Bookkeeping between two block updates, one warp per cluster k (lanes
 // stride over batches, then over PCs).
 //  - fold the block just updated (prev) into O and Ysum, refresh Y
@@ -633,6 +937,9 @@ struct Gpu {
     size_t capNd = 0, capRaw = 0, capN = 0, capRb = 0, capPc = 0, capTt = 0, capTiles = 0, capBT = 0,
            capCT = 0, capXs = 0, capRs = 0;  // capNd, capRb, capXs, capRs in bytes
     int h16 = 0;        // Z and R stored as __half
+    int sms = 0;        // streaming multiprocessors of the device
+    int smem = 0;       // shared memory a CUDA block may have (opting in)
+    int fused = -1;     // whether k_dotsoftmax has tensor-core code for the device (-1: not known yet)
     __half* Yh = 0;     // half copy of the centroids for the half gemm
     __half* Wh = 0;     // ... and of the correction coefficients
     int d = 0, K = 0, B = 0, nblk = 0;
@@ -686,7 +993,11 @@ int use_device(int dev) {
         G.init = false;
     }
     CK(cudaSetDevice(dev));
-    if (!G.init) { CK(cublasCreate(&G.h)); G.init = true; G.dev = dev; }
+    if (!G.init) {
+        CK(cublasCreate(&G.h)); G.init = true; G.dev = dev; G.fused = -1;
+        CK(cudaDeviceGetAttribute(&G.sms, cudaDevAttrMultiProcessorCount, dev));
+        CK(cudaDeviceGetAttribute(&G.smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
+    }
     return 0;
 }
 
@@ -900,6 +1211,64 @@ inline void softmax(void* R, const float* L, const int* lab, float* okm, float* 
     else if (K % 4 == 0) k_softmax<float, true, SOFTMAX_CPW><<<g, SOFTMAX_THREADS, shm>>>((float*)R, SOFTMAX_ARGS);
     else k_softmax<float, false, SOFTMAX_CPW><<<g, SOFTMAX_THREADS, shm>>>((float*)R, SOFTMAX_ARGS);
 #undef SOFTMAX_ARGS
+}
+
+// k_dotsoftmax: whether it can run here (the code the device runs was compiled
+// for 7.5 or later: not the PTX for 6.0) and for this shape; its launch: as
+// many CUDA blocks as fit on the device at once (fewer for a small block of
+// cells), each taking a run of the tiles. Blocks of 16 warps, or of 8 where
+// the shared memory of 16 is more than a block may have (d and K near 128).
+const int FUSED_DMAX = 128;
+inline size_t fused_smem(int d, int K, int W) {
+    const int NT = (K + 7) / 8, dw = 8 * ((d + 15) / 16) + 4, tw = (std::max(16 * dw, 8 * K) + 3) & ~3;
+    return sizeof(unsigned) * ((size_t)8 * NT * dw + (size_t)W * tw + (size_t)W * K + W);
+}
+inline bool fused_ok(int d, int K) {
+    if (G.fused < 0) {
+        cudaFuncAttributes a;
+        G.fused = cudaFuncGetAttributes(&a, k_dotsoftmax<1>) == cudaSuccess && a.ptxVersion >= 75;
+    }
+    return G.fused && G.h16 && K <= 128 && d <= FUSED_DMAX && fused_smem(d, K, 8) <= (size_t)G.smem;
+}
+template <int NT>
+int fused_launch(const __half* Z, const float* Y, __half* R, const float* L, const int* lab, float* okm, float* oen,
+                 float* O, int n, int d, int K, int B, int bs, float c, int useL, int want) {
+    static int cd = -1, cK = -1, cdev = -1, W = 0, per = 0;   // for the last shape: warps, blocks per multiprocessor
+    if (d != cd || K != cK || G.dev != cdev) {
+        W = fused_smem(d, K, 16) <= (size_t)G.smem ? 16 : 8;
+        const size_t shm = fused_smem(d, K, W);
+        if (shm > 48 * 1024)
+            CK(cudaFuncSetAttribute(k_dotsoftmax<NT>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)shm));
+        CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, k_dotsoftmax<NT>, 32 * W, shm));
+        if (per < 1) return __LINE__;
+        cd = d; cK = K; cdev = G.dev;
+    }
+    const int tiles = (n + 15) / 16, grid = std::max(1, std::min(per * G.sms, (tiles + W - 1) / W));
+    k_dotsoftmax<NT><<<grid, 32 * W, fused_smem(d, K, W)>>>(Z, Y, R, L, lab, okm, oen, O, n, d, K, B, bs, c, useL, want);
+    return 0;
+}
+// R (n x K, half) = the soft assignments from the dot products of Zb's rows and Y
+inline int dotsoftmax(const void* Zb, const float* Y, void* R, const float* L, const int* lab, float* okm,
+                      float* oen, float* O, int n, int d, int K, int B, int bs, float c, int useL, int want) {
+#define FUSED_CASE(nt) case nt: return fused_launch<nt>((const __half*)Zb, Y, (__half*)R, L, lab, okm, oen, O, \
+                                                        n, d, K, B, bs, c, useL, want);
+    switch ((K + 7) / 8) {
+        FUSED_CASE(1) FUSED_CASE(2) FUSED_CASE(3) FUSED_CASE(4) FUSED_CASE(5) FUSED_CASE(6) FUSED_CASE(7)
+        FUSED_CASE(8) FUSED_CASE(9) FUSED_CASE(10) FUSED_CASE(11) FUSED_CASE(12) FUSED_CASE(13) FUSED_CASE(14)
+        FUSED_CASE(15) FUSED_CASE(16)
+    }
+#undef FUSED_CASE
+    return __LINE__;
+}
+// The soft assignments of a block of cells (n rows of Z from Zb), R = softmax(c
+// (Z Y^T - 1) + L[batch]) with the column sums into O: in one kernel where it
+// can (fused_ok), else the product (cuBLAS) and then the softmax.
+inline int assign(const void* Zb, const float* Y, const float* L, const int* lab, float* okm, float* oen, float* O,
+                  int n, float c, int useL) {
+    if (fused_ok(G.d, G.K)) return dotsoftmax(Zb, Y, G.Rb, L, lab, okm, oen, O, n, G.d, G.K, G.B, n, c, useL, 1);
+    CK(gemm_dot(Zb, n, Y, G.Rb));
+    softmax(G.Rb, L, lab, okm, oen, O, n, G.K, G.B, n, c, useL, 1);
+    return 0;
 }
 
 // 1 if half-precision storage is usable on the current device: tensor cores
@@ -1490,8 +1859,7 @@ extern "C" int hg_run(const float* pcs, const int32_t* batch, long long N_, int 
     CK(cudaMemsetAsync(G.Oblk, 0, nblk * BK * sizeof(float), 0));
     for (int q = 0; q < fb; q++) {
         const size_t s = rowoff(q); const int n = (int)(rowoff(q + 1) - s);
-        CK(gemm_dot(Zat(s), n, G.Y, G.Rb));
-        softmax(G.Rb, nullptr, G.lab + s, G.okm + s, G.oen + s, G.Oblk + q * BK, n, K, B, n, c, 0, 1);
+        CK(assign(Zat(s), G.Y, nullptr, G.lab + s, G.okm + s, G.oen + s, G.Oblk + q * BK, n, c, 0));
         CK(gemm_rtx(G.Rb, Zat(s), n, G.Yblk + q * Kd));
     }
     if (fb < nblk) k_extrap<<<tgrid(K), 128>>>(G.Oblk, G.Yblk, nblk, fb, N, bs, B, K, d);
@@ -1517,8 +1885,7 @@ extern "C" int hg_run(const float* pcs, const int32_t* batch, long long N_, int 
                 k_between<<<wgrid(K), 256>>>(G.O, G.Onew, ps < 0 ? nullptr : G.Oblk + ps * BK, G.Oblk + q * BK,
                                              G.L, G.Prb, G.Ysum, G.Ynew, ps < 0 ? nullptr : G.Yblk + ps * Kd,
                                              G.Y, B, K, d, G.Th);
-                CK(gemm_dot(Zb, n, G.Y, G.Rb));
-                softmax(G.Rb, G.L, G.lab + s, G.okm + s, G.oen + s, G.Onew, n, K, B, n, c, 1, 1);
+                CK(assign(Zb, G.Y, G.L, G.lab + s, G.okm + s, G.oen + s, G.Onew, n, c, 1));
                 CK(gemm_rtx(G.Rb, Zb, n, G.Ynew));
                 ps = q;
                 if (!fit && !last) continue;
