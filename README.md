@@ -25,35 +25,36 @@ i9-10900X (10 cores) and an RTX 3090 (24 GB).
 
 ### Real data: time
 
-| dataset | cells | batches | harmonypy 2.1 | brisc | **eca (CPU)** | **eca (GPU)** | rapids-singlecell 0.18 |
+| dataset | cells | batches | harmonypy 2.1 | brisc | **eca (CPU)** | **eca (GPU)** | rapids-singlecell 0.19 |
 |---|---|---|---|---|---|---|---|
-| dkd | 39k | 11 | 0.81 s | 173 ms | **26 ms** | **5.7 ms** | 94 ms |
-| gtex_v9 | 208k | 53 | 1.68 s | 550 ms | **89 ms** | **12.5 ms** | 299 ms |
-| hypomap | 384k | 29 | 3.75 s | 860 ms | **137 ms** | **16.7 ms** | 442 ms |
-| immune_cell_atlas | 325k | 12 | 2.53 s | 513 ms | **99 ms** | **11.8 ms** | 352 ms |
-| mouse_pancreas_atlas | 291k | 56 | 3.93 s | 503 ms | **116 ms** | **14.0 ms** | 342 ms |
+| dkd | 39k | 11 | 0.81 s | 173 ms | **26 ms** | **5.7 ms** | 34 ms |
+| gtex_v9 | 208k | 53 | 1.68 s | 550 ms | **89 ms** | **12.5 ms** | 72 ms |
+| hypomap | 384k | 29 | 3.75 s | 860 ms | **137 ms** | **16.7 ms** | 97 ms |
+| immune_cell_atlas | 325k | 12 | 2.53 s | 513 ms | **99 ms** | **11.8 ms** | 78 ms |
+| mouse_pancreas_atlas | 291k | 56 | 3.93 s | 503 ms | **116 ms** | **14.0 ms** | 76 ms |
 
 ### Real data: peak memory (input not counted)
 
 Host memory for the CPU methods, GPU memory for the GPU methods. The CPU
 figure includes the result array (the same size as the input); with
 `out=PCs` (correction in place) it is 74 MiB on hypomap. The GPU figure
-likewise includes the result array.
+likewise includes the result array; both GPU columns come from the same
+script.
 
 | dataset | input | brisc | **eca (CPU)** | **eca (GPU)** | rapids-singlecell |
 |---|---|---|---|---|---|
-| dkd | 7 MiB | 47 MiB | **25 MiB** | **42 MiB** | 68 MiB |
-| gtex_v9 | 40 MiB | 182 MiB | **98 MiB** | **106 MiB** | 240 MiB |
-| hypomap | 73 MiB | 306 MiB | **169 MiB** | **184 MiB** | 444 MiB |
-| immune_cell_atlas | 62 MiB | 269 MiB | **145 MiB** | **140 MiB** | 460 MiB |
-| mouse_pancreas_atlas | 55 MiB | 245 MiB | **132 MiB** | **138 MiB** | 388 MiB |
+| dkd | 7 MiB | 47 MiB | **25 MiB** | **42 MiB** | 38 MiB |
+| gtex_v9 | 40 MiB | 182 MiB | **98 MiB** | **124 MiB** | 174 MiB |
+| hypomap | 73 MiB | 306 MiB | **169 MiB** | **184 MiB** | 308 MiB |
+| immune_cell_atlas | 62 MiB | 269 MiB | **145 MiB** | **158 MiB** | 260 MiB |
+| mouse_pancreas_atlas | 55 MiB | 245 MiB | **132 MiB** | **156 MiB** | 242 MiB |
 
 ### Large inputs (synthetic data)
 
 | cells | brisc | **eca (CPU)** | **eca (GPU)** | rapids-singlecell |
 |---|---|---|---|---|
-| 1M | 2.72 s | **0.35 s** | **0.05 s** | 0.77 s |
-| 10M | 25.1 s | **3.3 s** | **0.32 s** | 3.46 s |
+| 1M | 2.72 s | **0.35 s** | **0.05 s** | 0.18 s |
+| 10M | 25.1 s | **3.3 s** | **0.32 s** | 0.72 s |
 | 24M | | | **1.0 s** | |
 | 40M | | | **1.4 s** | |
 | 64M | | | **2.2 s** | |
@@ -67,16 +68,16 @@ Batch mixing / cell-type purity / macro-averaged purity, mean over 5 seeds:
 
 | dataset | harmonypy 2.1 | brisc | **eca (CPU)** | rapids-singlecell |
 |---|---|---|---|---|
-| dkd | 0.643 / 0.944 / 0.885 | 0.641 / 0.944 / 0.884 | 0.642 / 0.944 / 0.886 | 0.643 / 0.944 / 0.887 |
-| gtex_v9 | 0.531 / 0.767 / 0.472 | 0.527 / 0.772 / 0.478 | 0.527 / 0.772 / 0.478 | 0.528 / 0.771 / 0.478 |
-| hypomap | 0.511 / 0.973 / 0.791 | 0.509 / 0.972 / 0.787 | 0.509 / 0.974 / 0.798 | 0.510 / 0.973 / 0.795 |
-| immune_cell_atlas | 0.489 / 0.780 / 0.659 | 0.480 / 0.783 / 0.662 | 0.482 / 0.783 / 0.662 | 0.481 / 0.783 / 0.663 |
-| mouse_pancreas_atlas | 0.515 / 0.971 / 0.833 | 0.514 / 0.979 / 0.866 | 0.514 / 0.979 / 0.866 | 0.514 / 0.980 / 0.862 |
+| dkd | 0.643 / 0.944 / 0.885 | 0.641 / 0.944 / 0.884 | 0.642 / 0.944 / 0.886 | 0.643 / 0.944 / 0.888 |
+| gtex_v9 | 0.531 / 0.767 / 0.472 | 0.527 / 0.772 / 0.478 | 0.527 / 0.772 / 0.478 | 0.527 / 0.772 / 0.478 |
+| hypomap | 0.511 / 0.973 / 0.791 | 0.509 / 0.972 / 0.787 | 0.509 / 0.974 / 0.798 | 0.509 / 0.974 / 0.795 |
+| immune_cell_atlas | 0.489 / 0.780 / 0.659 | 0.480 / 0.783 / 0.662 | 0.482 / 0.783 / 0.662 | 0.481 / 0.783 / 0.662 |
+| mouse_pancreas_atlas | 0.515 / 0.971 / 0.833 | 0.514 / 0.979 / 0.866 | 0.514 / 0.979 / 0.866 | 0.514 / 0.979 / 0.858 |
 
 brisc, eca and rapids-singlecell agree to within seed-to-seed noise (standard
-deviations up to 0.002 for mixing and purity, 0.008 for macro-averaged
+deviations up to 0.002 for mixing and purity, 0.009 for macro-averaged
 purity), except on hypomap, where eca's purity and macro-averaged purity are
-0.002 and 0.011 above brisc's (rapids-singlecell lies in between). harmonypy
+0.002 and 0.011 above brisc's (rapids-singlecell's 0.002 and 0.008). harmonypy
 mixes slightly more and keeps slightly less purity on gtex_v9 and
 immune_cell_atlas; on mouse_pancreas_atlas it stopped at 10 iterations
 without converging for 3 of the 5 seeds. The GPU version's figures are
@@ -87,8 +88,16 @@ within 0.007 of the CPU version's.
 - Time is the best of the calls after the first one in a process; one process
   per run, never two at once. The first GPU call takes about 0.16 s more
   (CUDA start-up).
-- The GPU methods take and return CuPy arrays (rapids-singlecell only accepts
-  GPU arrays), so host-to-GPU transfer is not included.
+- The GPU methods take and return CuPy arrays, so host-to-GPU transfer is not
+  included.
+- rapids-singlecell is version 0.19.0rc2 (the `rapids-singlecell-cu12` wheel,
+  with machine code for this GPU), with its default settings: float32, 4
+  clustering passes per iteration on 5% blocks. eca with those settings takes
+  11.4, 24.8, 32.8, 18.4 and 19.3 ms on the five datasets, 79 ms at 1M cells
+  and 414 ms at 10M; rapids-singlecell's `bfloat16=True` is no faster here.
+  Its first call in a new environment takes about 12 s (kernel compilation,
+  then cached). At 24M cells (not in place) eca takes 0.75 s and 8.5 GB of
+  GPU memory besides the input, rapids-singlecell 1.69 s and 18.7 GB.
 - "brisc" is the brisc implementation kept in this repository
   (`eca_harmony._brisc`, 20 threads), not a call through the brisc package's
   `SingleCell` interface.
