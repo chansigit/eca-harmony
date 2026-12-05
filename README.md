@@ -115,6 +115,21 @@ within 0.007 of the CPU version's.
 
 ## Install
 
+Each release has wheels for Linux x86-64 (CPython 3.10 to 3.14, glibc 2.28
+or later) with the CPU and the GPU part; pick the file for your Python on the
+[releases page](https://github.com/chansigit/eca-harmony/releases/latest):
+
+```bash
+pip install https://github.com/chansigit/eca-harmony/releases/download/v0.2.1/eca_harmony-0.2.1-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
+pip install nvidia-cublas-cu12 nvidia-cusolver-cu12   # for the GPU part, unless CUDA 12 is installed
+```
+
+The wheels' GPU part has machine code for compute capability 6.0 to 9.0 and
+needs a driver for CUDA 12; cuBLAS and cuSOLVER come from the `nvidia-*-cu12`
+packages or a CUDA install. Here they run as fast as a build from source.
+
+To build from source instead:
+
 ```bash
 pip install .                         # CPU part: C++17 compiler, OpenMP, numpy, scipy, Cython>=3
 ECA_HARMONY_MARCH= pip install .      # portable build, not tuned to this CPU
