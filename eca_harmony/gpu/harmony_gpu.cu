@@ -40,6 +40,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <thread>
@@ -972,7 +973,17 @@ struct Gpu {
     void* pinned = 0; size_t pinned_bytes = 0;
 } G;
 
-#define CK(x) do { if ((x) != 0) return __LINE__; } while (0)
+// The failed CUDA-library call behind a nonzero return, for hg_last_error; our own
+// functions (CK(dalloc(...)) etc.) return line numbers and leave the inner message.
+thread_local char g_err[512];
+void note_err(const char* expr, int code, int line) {
+    const char* what = !strncmp(expr, "cublas", 6) ? cublasGetStatusString((cublasStatus_t)code)
+                     : !strncmp(expr, "cusolver", 8) ? "cuSOLVER error"
+                     : cudaGetErrorString((cudaError_t)code);
+    snprintf(g_err, sizeof g_err, "%s failed with %d (%s) at line %d", expr, code, what, line);
+}
+#define CK(x) do { int ck_ = (int)(x); if (ck_ != 0) { if (!strncmp(#x, "cu", 2)) note_err(#x, ck_, __LINE__); \
+                                                return __LINE__; } } while (0)
 
 template <class T> int dalloc(T*& p, size_t n) {
     if (p) cudaFree(p);
@@ -982,7 +993,7 @@ template <class T> int dalloc(T*& p, size_t n) {
     // one: a later call checks the last error after launching its kernels
     // (build_orders) and would take it for its own.
     p = 0;
-    cudaGetLastError();
+    note_err("cudaMalloc", (int)cudaGetLastError(), __LINE__);
     return 1;
 }
 
@@ -991,7 +1002,7 @@ int ensure_pinned(size_t need) {
         if (G.pinned) cudaFreeHost(G.pinned);
         G.pinned = 0; G.pinned_bytes = 0;
         if (cudaHostAlloc(&G.pinned, need, cudaHostAllocDefault) != cudaSuccess) {
-            G.pinned = 0; cudaGetLastError();  // (as in dalloc)
+            G.pinned = 0; note_err("cudaHostAlloc", (int)cudaGetLastError(), __LINE__);  // (as in dalloc)
             return __LINE__;
         }
         G.pinned_bytes = need;
@@ -1003,6 +1014,7 @@ void free_all();
 
 // Select the device for the calling thread; buffers belong to one device at a time.
 int use_device(int dev) {
+    g_err[0] = 0;
     if (G.init && dev != G.dev) {
         CK(cudaSetDevice(G.dev));
         free_all();
@@ -1421,6 +1433,7 @@ int pca_ensure(long long nnz, long long N, int Gn, int d, int nc, int host_out) 
 
 }  // namespace
 
+extern "C" const char* hg_last_error() { return g_err; }
 extern "C" void hg_free() { if (G.init) { cudaSetDevice(G.dev); free_all(); } }
 
 // Creates the CUDA context and library handles on `device` (the slow one-off

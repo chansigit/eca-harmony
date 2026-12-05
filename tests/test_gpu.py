@@ -365,8 +365,11 @@ def test_gpu_no_pcs():
 
 def _run_python(code, timeout=120, **env):
     import subprocess
-    return subprocess.run([sys.executable, '-c', code], env=subprocess_env(**env), capture_output=True,
-                          text=True, timeout=timeout)
+    run = subprocess.run([sys.executable, '-c', code], env=subprocess_env(**env), capture_output=True,
+                         text=True, timeout=timeout)
+    if 'busy or unavailable' in run.stderr:   # an exclusive-process GPU, already held by this process
+        pytest.skip('the GPU takes one process at a time (compute mode Exclusive_Process)')
+    return run
 
 
 def test_gpu_kmeans_sample_smaller_than_the_clusters():
@@ -434,10 +437,20 @@ def test_gpu_after_running_out_of_memory():
     from eca_harmony.gpu import warmup
     PCs, batch, _ = make_data(n_per=300)
     ref = harmonize_gpu(PCs, batch)
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match='out of memory'):
         warmup(num_cells=60_000_000, num_PCs=1000)   # ~120 GB
     for _ in range(3):
         assert rel(harmonize_gpu(PCs, batch), ref) < 1e-3
+
+
+def test_gpu_error_names_the_failed_call():
+    # the message says which CUDA call failed and why, not only its line
+    from eca_harmony.gpu import half_precision_supported
+    PCs, batch, _ = make_data(n_per=300)
+    ref = harmonize_gpu(PCs, batch)
+    with pytest.raises(RuntimeError, match=r'cudaSetDevice\(dev\) failed with 101 \(invalid device ordinal\)'):
+        half_precision_supported(999)
+    assert rel(harmonize_gpu(PCs, batch), ref) < 1e-3
 
 
 def test_pca_refuses_malformed_csr_and_infinity():

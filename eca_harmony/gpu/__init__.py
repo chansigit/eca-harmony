@@ -98,8 +98,16 @@ def _load():
         lib.hg_half_supported.restype = c.c_int
         lib.hg_half_supported.argtypes = [c.c_int]
         lib.hg_free.restype = None
+        lib.hg_last_error.restype = c.c_char_p
+        lib.hg_last_error.argtypes = []
         _lib = lib
     return _lib
+
+
+def _last_error():
+    """': <the failed CUDA call, its code and message>', from this thread's last failure."""
+    msg = _lib.hg_last_error().decode() if _lib is not None else ''
+    return f': {msg}' if msg else ''
 
 
 # ---- array plumbing: NumPy (host), CuPy and PyTorch (host or device)
@@ -298,7 +306,7 @@ def half_precision_supported(device=0):
         with _lock:
             rc = _load().hg_half_supported(device)
         if rc < 0:
-            raise RuntimeError('could not initialise the GPU')
+            raise RuntimeError(f'could not initialise the GPU{_last_error()}')
         _half_ok[device] = bool(rc)
     return _half_ok[device]
 
@@ -479,7 +487,7 @@ def eharmonize_gpu(PCs, batch_labels, *, num_clusters=None, max_iterations=10,
                                  'there is no valid result')
     if rc:
         raise RuntimeError(f'harmony_gpu failed (code {rc}; positive = line '
-                           f'of the failing CUDA call in harmony_gpu.cu)')
+                           f'of the failing CUDA call in harmony_gpu.cu){_last_error()}')
     _order_streams(streams, before=False)
     if return_info:
         return dst.obj, dict(
@@ -571,7 +579,7 @@ def pca_gpu(X, num_PCs=50, *, max_value=None, chunk_size=None,
         raise ValueError('X contains NaN or infinite values')
     if rc:
         raise RuntimeError(f'pca_gpu failed (code {rc}; positive = line of '
-                           f'the failing CUDA call in harmony_gpu.cu)')
+                           f'the failing CUDA call in harmony_gpu.cu){_last_error()}')
     _order_streams(streams, before=False)
     if return_info:
         return dst.obj, dict(
@@ -629,7 +637,7 @@ def warmup(num_cells=0, num_PCs=50, num_batches=2, *, num_clusters=None,
                                int(num_batches), (N + bs - 1) // bs, int(pca),
                                int(_use_half(precision, device)))
             if rc:
-                raise RuntimeError(f'harmony_gpu warm-up failed (code {rc})')
+                raise RuntimeError(f'harmony_gpu warm-up failed (code {rc}){_last_error()}')
 
 
 def free_gpu_memory():
