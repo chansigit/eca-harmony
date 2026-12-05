@@ -220,6 +220,18 @@ cdef inline unsigned long long mix(unsigned long long z) noexcept nogil:
     return z ^ (z >> 31)
 
 
+cdef inline bint bad_norm(float q) noexcept nogil:
+    # Whether a row's sum of squares q is zero, overflowed (3e38 or more),
+    # infinite or NaN. Tested on the bits: this module is built with
+    # -ffast-math, under which a comparison may assume q is not NaN, and gcc 14
+    # compiles `not (q > 0 and q < 3e38)` to let NaN through. For q >= 0 the
+    # bits order like the values; 0x7f61b1e6 is 3e38f, and inf and NaN lie above.
+    cdef unsigned int u
+    memcpy(&u, &q, sizeof(float))
+    u &= 0x7fffffff
+    return u == 0 or u >= 0x7f61b1e6
+
+
 cdef inline unsigned long long permute(unsigned long long i, unsigned long long n,
                                        int half, unsigned long long key) noexcept nogil:
     # Pseudo-random permutation of [0, n): a 4-round Feistel network on
@@ -403,7 +415,7 @@ def prepare(PCs, const int[::1] batch, const int B,
                 norm = 0
                 for j in range(d):
                     norm = norm + row[j] * row[j]
-                if not (norm > 0 and norm < <float> 3e38):
+                if bad_norm(norm):
                     bad |= 1
                 norm = <float> 1 / sqrt(norm)
                 if h16:

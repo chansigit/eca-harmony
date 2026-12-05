@@ -160,6 +160,13 @@ def test_fast_input_validation():
     bad = PCs.copy(); bad[5] = np.nan
     with pytest.raises(ValueError):
         harmonize_fast(bad, batch)
+    # one bad entry, either working precision, float64 read in place
+    for v in (np.nan, np.inf, -np.inf):
+        for dtype in (np.float32, np.float64):
+            for precision in ('auto', 'float32'):
+                one = PCs.astype(dtype); one[9, 3] = v
+                with pytest.raises(ValueError):
+                    harmonize_fast(one, batch, precision=precision)
     zero = PCs.copy(); zero[7] = 0
     with pytest.raises(ValueError):
         harmonize_fast(zero, batch)
