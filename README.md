@@ -129,7 +129,7 @@ or later) with the CPU and the GPU part; pick the file for your Python on the
 [releases page](https://github.com/chansigit/eca-harmony/releases/latest):
 
 ```bash
-pip install https://github.com/chansigit/eca-harmony/releases/download/v0.2.2/eca_harmony-0.2.2-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
+pip install https://github.com/chansigit/eca-harmony/releases/download/v0.2.3/eca_harmony-0.2.3-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
 pip install nvidia-cublas-cu12 nvidia-cusolver-cu12   # for the GPU part, unless CUDA 12 is installed
 ```
 
