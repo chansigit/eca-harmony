@@ -16,7 +16,7 @@ except (OSError, RuntimeError) as e:
     pytest.skip(f'GPU not usable: {e}', allow_module_level=True)
 
 from eca_harmony._brisc import harmonize          # brisc's implementation (reference)
-from test_harmony import make_data, knn_purity
+from test_harmony import make_data, knn_purity, subprocess_env
 
 
 def rel(a, b):
@@ -365,8 +365,7 @@ def test_gpu_no_pcs():
 
 def _run_python(code, timeout=120, **env):
     import subprocess
-    env = dict(os.environ, PYTHONPATH=os.path.dirname(os.path.dirname(eca_harmony.__file__)), **env)
-    return subprocess.run([sys.executable, '-c', code], env=env, capture_output=True,
+    return subprocess.run([sys.executable, '-c', code], env=subprocess_env(**env), capture_output=True,
                           text=True, timeout=timeout)
 
 

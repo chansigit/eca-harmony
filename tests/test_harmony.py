@@ -1,3 +1,5 @@
+import os
+
 import numpy as np
 import pytest
 
@@ -18,6 +20,20 @@ def make_data(seed=0, n_per=1500, n_pcs=20):
             celltype += [c] * n
     return (np.vstack(PCs).astype(np.float32), np.array(batch),
             np.array(celltype))
+
+
+def subprocess_env(**extra):
+    """
+    The environment for a Python subprocess that must import this same
+    eca_harmony: its directory first on PYTHONPATH, followed by the caller's
+    own PYTHONPATH (which may be where numpy is found, as in a container that
+    keeps its packages outside site-packages). No empty entry, which would put
+    the working directory on the path.
+    """
+    import eca_harmony
+    here = os.path.dirname(os.path.dirname(eca_harmony.__file__))
+    path = os.pathsep.join(p for p in (here, os.environ.get('PYTHONPATH')) if p)
+    return dict(os.environ, PYTHONPATH=path, **extra)
 
 
 def knn_purity(X, labels, k=15):
@@ -540,15 +556,13 @@ def test_factorize_integer_extremes():
 
 
 def test_import_keeps_cpu_affinity():
-    import os, subprocess, sys
-    import eca_harmony
+    import subprocess, sys
     if not hasattr(os, 'sched_setaffinity'):
         pytest.skip('Linux only')
     cpu = min(os.sched_getaffinity(0))
     code = (f'import os; os.sched_setaffinity(0, {{{cpu}}}); import eca_harmony; '
             f'print(sorted(os.sched_getaffinity(0)))')
-    env = dict(os.environ, PYTHONPATH=os.path.dirname(os.path.dirname(eca_harmony.__file__)))
-    out = subprocess.run([sys.executable, '-c', code], env=env, capture_output=True,
+    out = subprocess.run([sys.executable, '-c', code], env=subprocess_env(), capture_output=True,
                          text=True, check=True).stdout
     assert out.strip() == f'[{cpu}]'
 
@@ -571,14 +585,11 @@ def test_blas_limits_restored_after_overlapping_calls():
 def test_reference_under_an_openmp_thread_limit():
     # the k-means of brisc_harmonize splits the cells among the threads it asks
     # for: with fewer it crashed
-    import os, subprocess, sys
-    import eca_harmony
+    import subprocess, sys
     code = ('import numpy as np; from eca_harmony.api import brisc_harmonize; '
             'rng = np.random.default_rng(0); X = rng.normal(size=(5000, 10)); '
             'Z = brisc_harmonize(X, np.arange(5000) % 4, num_threads=4); '
             'print(bool(np.isfinite(Z).all()))')
-    env = dict(os.environ, OMP_THREAD_LIMIT='1',
-               PYTHONPATH=os.path.dirname(os.path.dirname(eca_harmony.__file__)))
-    run = subprocess.run([sys.executable, '-c', code], env=env, capture_output=True,
-                         text=True, timeout=300)
+    run = subprocess.run([sys.executable, '-c', code], env=subprocess_env(OMP_THREAD_LIMIT='1'),
+                         capture_output=True, text=True, timeout=300)
     assert run.returncode == 0 and run.stdout.strip() == 'True', run.stderr[-500:]
