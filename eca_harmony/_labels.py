@@ -85,7 +85,11 @@ def factorize(labels) -> tuple[np.ndarray, int]:
     if n and kind in 'iu':
         lo, hi = int(labels.min()), int(labels.max())
         if hi - lo < 4 * n + 1024:
-            return _dense((labels - lo).astype(np.intp, copy=False), hi - lo + 1)
+            # the offsets in 64 bits: in the labels' own type they can wrap
+            # (int8 [-128, 127]: 127 - -128 = -1)
+            wide = np.uint64 if kind == 'u' else np.int64
+            offsets = labels.astype(wide, copy=False) - wide(lo)
+            return _dense(offsets.astype(np.intp, copy=False), hi - lo + 1)
     elif n and kind in 'US' and _rows is not None and labels.dtype.itemsize:
         labels = np.ascontiguousarray(labels)
         codes, first = _rows(labels.view(np.uint8).reshape(n, labels.dtype.itemsize))

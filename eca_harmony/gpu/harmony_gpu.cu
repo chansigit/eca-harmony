@@ -60,8 +60,8 @@ __device__ inline float tof(__half x) { return __half2float(x); }
 __device__ inline void put(float* p, float v) { *p = v; }
 __device__ inline void put(__half* p, float v) { *p = __float2half(v); }
 
-__global__ void k_tohalf(const float* x, __half* y, int n) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
+__global__ void k_tohalf(const float* x, __half* y, long long n) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] = __float2half(x[i]);
 }
 
@@ -75,6 +75,11 @@ template <bool P> __device__ inline void put2(float* p, float x, float y) { if (
 template <bool P> __device__ inline void put2(__half* p, float x, float y) {
     if (P) *(__half2*)p = __floats2half2_rn(x, y); else *p = __float2half(x);
 }
+
+// Half precision is used only for PCs below this in magnitude: the float16
+// copies of the PCs and the corrections (up to about twice as large) stay
+// finite. (HALF_LIMIT in api.py, the same for the CPU.)
+const float HALF_LIMIT = 16384.f;
 
 // One warp per row: dst[didx[i]] = src[sidx[i]] (optionally L2-normalised).
 // An index of -1 marks a padding row (see "Layout"). With P (w even, both
@@ -96,12 +101,19 @@ __global__ void k_rows(const S* src, const int* sidx, D* dst, const int* didx,
     const S* s = src + (size_t)(sidx ? sidx[i] : i) * w;
     float inv = 1.f;
     if (normalize) {
-        float q = 0;
-        for (int j = j0; j < w; j += step) { float2 v = get2<P>(&s[j]); q += v.x * v.x + v.y * v.y; }
+        float q = 0, m = 0;
+        for (int j = j0; j < w; j += step) {
+            float2 v = get2<P>(&s[j]); q += v.x * v.x + v.y * v.y; m = fmaxf(m, fmaxf(fabsf(v.x), fabsf(v.y)));
+        }
         WSUM(q)
-        // normalize == 1: the input, where a zero or non-finite row is an error;
+        // normalize == 1: the input, where a zero or non-finite row is an error
+        // (bit 1 of *bad) and a value too large for half precision is noted (bit 2);
         // 2: corrected rows, among them padding rows (zeros, which stay zeros)
-        if (normalize == 1 && lane == 0 && !(q > 0.f && q < 3.0e38f)) *bad = 1;
+        if (normalize == 1) {
+            WMAX(m)
+            if (lane == 0 && !(q > 0.f && q < 3.0e38f)) atomicOr(bad, 1);
+            if (lane == 0 && m >= HALF_LIMIT) atomicOr(bad, 2);
+        }
         inv = q > 0.f ? rsqrtf(q) : 0.f;
     }
     for (int j = j0; j < w; j += step) { float2 v = get2<P>(&s[j]); put2<P>(&o[j], v.x * inv, v.y * inv); }
@@ -637,7 +649,7 @@ __global__ void k_between(float* O, float* Onew, float* Oprev, const float* Onex
             Ysum[p] = v; Yprev[p] = nv; q += v * v;
         }
         WSUM(q)
-        float inv = rsqrtf(q);
+        float inv = q > 0.f ? rsqrtf(q) : 0.f;  // (a zero centroid stays zero)
         for (int j = lane; j < d; j += 32) Y[(size_t)k * d + j] = Ysum[(size_t)k * d + j] * inv;
     }
 }
@@ -658,7 +670,7 @@ __global__ void k_reset(float* O, const float* Oblk, float* Ysum, const float* Y
         for (int s = 0; s < nblk; s++) a += Yblk[((size_t)s * K + k) * d + j];
         Ysum[(size_t)k * d + j] = a; q += a * a;
     }
-    float inv = rsqrtf(q);
+    float inv = q > 0.f ? rsqrtf(q) : 0.f;
     for (int j = 0; j < d; j++) Y[(size_t)k * d + j] = Ysum[(size_t)k * d + j] * inv;
 }
 
@@ -965,14 +977,23 @@ struct Gpu {
 template <class T> int dalloc(T*& p, size_t n) {
     if (p) cudaFree(p);
     p = 0;
-    return cudaMalloc(&p, std::max<size_t>(n, 1) * sizeof(T)) != cudaSuccess;
+    if (cudaMalloc(&p, std::max<size_t>(n, 1) * sizeof(T)) == cudaSuccess) return 0;
+    // Out of memory. Clear the error, which CUDA keeps as this thread's last
+    // one: a later call checks the last error after launching its kernels
+    // (build_orders) and would take it for its own.
+    p = 0;
+    cudaGetLastError();
+    return 1;
 }
 
 int ensure_pinned(size_t need) {
     if (need > G.pinned_bytes) {
         if (G.pinned) cudaFreeHost(G.pinned);
         G.pinned = 0; G.pinned_bytes = 0;
-        CK(cudaHostAlloc(&G.pinned, need, cudaHostAllocDefault));
+        if (cudaHostAlloc(&G.pinned, need, cudaHostAllocDefault) != cudaSuccess) {
+            G.pinned = 0; cudaGetLastError();  // (as in dalloc)
+            return __LINE__;
+        }
         G.pinned_bytes = need;
     }
     return 0;
@@ -1027,15 +1048,17 @@ int ensure(long long N, long long Np, long long rb, int d, int K, int B, int nbl
     // big buffers only grow; small ones are rebuilt when the shape changes
     const size_t es = h16 ? sizeof(__half) : sizeof(float);
     G.h16 = h16;
-    if ((size_t)Np * d * es > G.capNd) { CK(dalloc(G.Z, ((size_t)Np * d * es + 3) / 4)); G.capNd = (size_t)Np * d * es; }
-    if (need_raw && (size_t)N * d > G.capRaw) { CK(dalloc(G.raw, N * d)); G.capRaw = (size_t)N * d; }
+    if ((size_t)Np * d * es > G.capNd) { G.capNd = 0; CK(dalloc(G.Z, ((size_t)Np * d * es + 3) / 4)); G.capNd = (size_t)Np * d * es; }
+    if (need_raw && (size_t)N * d > G.capRaw) { G.capRaw = 0; CK(dalloc(G.raw, N * d)); G.capRaw = (size_t)N * d; }
     if ((size_t)Np > G.capN) {
+        G.capN = 0;
         CK(dalloc(G.okm, Np)); CK(dalloc(G.oen, Np)); CK(dalloc(G.ord_blk, Np)); CK(dalloc(G.lab, Np));
         CK(dalloc(G.klab, Np)); G.capN = Np;
     }
-    if ((size_t)rb * K * es > G.capRb) { CK(dalloc(G.Rb, ((size_t)rb * K * es + 3) / 4)); G.capRb = (size_t)rb * K * es; }
-    if (!G.bad) { CK(dalloc(G.bad, 1)); CK(dalloc(G.acc, 4)); }
+    if ((size_t)rb * K * es > G.capRb) { G.capRb = 0; CK(dalloc(G.Rb, ((size_t)rb * K * es + 3) / 4)); G.capRb = (size_t)rb * K * es; }
+    if (!G.bad || !G.acc) { CK(dalloc(G.bad, 1)); CK(dalloc(G.acc, 4)); }
     if (d != G.d || K != G.K || B != G.B || nblk != G.nblk) {
+        G.d = -1;  // (until all of them are there: a failure below leaves the shape unknown)
         size_t BK = (size_t)B * K, Kd = (size_t)K * d;
         CK(dalloc(G.O, BK)); CK(dalloc(G.Onew, BK)); CK(dalloc(G.Oblk, BK * nblk)); CK(dalloc(G.L, BK));
         CK(dalloc(G.Prb, B)); CK(dalloc(G.Nb, B)); CK(dalloc(G.Th, B)); CK(dalloc(G.Ysum, Kd)); CK(dalloc(G.Ynew, Kd));
@@ -1053,14 +1076,15 @@ int ensure(long long N, long long Np, long long rb, int d, int K, int B, int nbl
 // for chunks of at most CT tiles of t rows.
 int ensure_tiles(size_t ntiles, size_t BT, size_t CT, int t, int d, int K) {
     if (ntiles > G.capTiles) {
+        G.capTiles = 0;
         CK(dalloc(G.tfirst, ntiles)); CK(dalloc(G.tn, ntiles)); CK(dalloc(G.tbatch, ntiles));
         CK(dalloc(G.pA, ntiles)); CK(dalloc(G.pAh, ntiles));
         G.capTiles = ntiles;
     }
-    if (BT > G.capBT) { CK(dalloc(G.pB, BT)); G.capBT = BT; }
-    if (CT * t * d > G.capPc) { CK(dalloc(G.Pc, CT * t * d)); G.capPc = CT * t * d; }
-    if (CT * K * d > G.capTt) { CK(dalloc(G.Tt, CT * K * d)); G.capTt = CT * K * d; }
-    if (CT > G.capCT) { CK(dalloc(G.pC, CT)); G.capCT = CT; }
+    if (BT > G.capBT) { G.capBT = 0; CK(dalloc(G.pB, BT)); G.capBT = BT; }
+    if (CT * t * d > G.capPc) { G.capPc = 0; CK(dalloc(G.Pc, CT * t * d)); G.capPc = CT * t * d; }
+    if (CT * K * d > G.capTt) { G.capTt = 0; CK(dalloc(G.Tt, CT * K * d)); G.capTt = CT * K * d; }
+    if (CT > G.capCT) { G.capCT = 0; CK(dalloc(G.pC, CT)); G.capCT = CT; }
     return 0;
 }
 
@@ -1098,6 +1122,7 @@ int build_orders(const int32_t* batch, int N, int B, int bs, int nblk, uint64_t 
         count[batch[i]]++;
     }
     for (int b = 0; b < B; b++) { if (count[b] == 0) return 2; Nb[b] = (float)count[b]; }
+    cudaGetLastError();  // (an earlier error of this thread's, not ours: see the check at the end)
     try {
         const dim3 g((N + 255) / 256);
         thrust::device_ptr<int> ord(ord_out), key(key_buf);
@@ -1372,22 +1397,24 @@ void free_all() {
 int pca_ensure(long long nnz, long long N, int Gn, int d, int nc, int host_out) {
     if (!G.sol) CK(cusolverDnCreate(&G.sol));
     if (!G.s_up) { CK(cudaStreamCreate(&G.s_up)); CK(cudaStreamCreate(&G.s_cmp)); }
-    if ((size_t)nnz > P.cap_nnz) { CK(dalloc(P.data, nnz)); CK(dalloc(P.idx, nnz)); P.cap_nnz = nnz; }
-    if ((size_t)N + 1 > P.cap_rows) { CK(dalloc(P.rowptr, N + 1)); P.cap_rows = N + 1; }
-    if ((size_t)nc * Gn > P.cap_dense) { CK(dalloc(P.dense, (size_t)nc * Gn)); P.cap_dense = (size_t)nc * Gn; }
+    if ((size_t)nnz > P.cap_nnz) { P.cap_nnz = 0; CK(dalloc(P.data, nnz)); CK(dalloc(P.idx, nnz)); P.cap_nnz = nnz; }
+    if ((size_t)N + 1 > P.cap_rows) { P.cap_rows = 0; CK(dalloc(P.rowptr, N + 1)); P.cap_rows = N + 1; }
+    if ((size_t)nc * Gn > P.cap_dense) { P.cap_dense = 0; CK(dalloc(P.dense, (size_t)nc * Gn)); P.cap_dense = (size_t)nc * Gn; }
     if ((size_t)nc > P.cap_ones) {
+        P.cap_ones = 0;
         CK(dalloc(P.ones, nc)); P.cap_ones = nc;
         std::vector<float> o(nc, 1.f);
         CK(cudaMemcpy(P.ones, o.data(), nc * sizeof(float), cudaMemcpyHostToDevice));
     }
-    if (host_out && (size_t)N * d > P.cap_out) { CK(dalloc(P.out, (size_t)N * d)); P.cap_out = (size_t)N * d; }
+    if (host_out && (size_t)N * d > P.cap_out) { P.cap_out = 0; CK(dalloc(P.out, (size_t)N * d)); P.cap_out = (size_t)N * d; }
     if (Gn != P.Gn) {
+        P.Gn = -1;  // (a failure below leaves the shape unknown)
         CK(dalloc(P.a, Gn)); CK(dalloc(P.b, Gn)); CK(dalloc(P.base, Gn)); CK(dalloc(P.colsum, Gn));
         CK(dalloc(P.W, Gn)); CK(dalloc(P.C, (size_t)Gn * Gn)); CK(dalloc(P.info, 1));
         CK(cusolverDnSsyevd_bufferSize(G.sol, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER, Gn, P.C, Gn, P.W, &P.lwork));
         CK(dalloc(P.work, P.lwork));
     }
-    if (Gn != P.Gn || d != P.d) { CK(dalloc(P.V, (size_t)Gn * d)); CK(dalloc(P.off, d)); }
+    if (Gn != P.Gn || d != P.d) { P.d = -1; CK(dalloc(P.V, (size_t)Gn * d)); CK(dalloc(P.off, d)); }
     P.Gn = Gn; P.d = d;
     return ensure_pinned(std::max((size_t)nnz * 8, host_out ? (size_t)N * d * sizeof(float) : 0));
 }
@@ -1501,6 +1528,7 @@ extern "C" int hg_pca(const float* data, const int32_t* indices, const int64_t* 
                         if (g <= prev) { e = 2; break; }
                         prev = g;
                         double v = data[p];
+                        if (!std::isfinite(v)) { e = 3; break; }
                         s[g] += v; q[g] += v * v;
                     }
                 }
@@ -1622,6 +1650,7 @@ extern "C" int hg_run(const float* pcs, const int32_t* batch, long long N_, int 
     const int bs = std::max(1, std::min(N, (int)std::ceil((double)N * block)));
     const int nblk = (N + bs - 1) / bs;
     if (n_clust < 2) return -4;  // the correction is fitted on one pass and applied in the next
+    if (d < 1 || K < 1 || K >= N_) return -7;
     half = half && HAVE_F16 && !in_dev && !out_dev;
     double t0 = now();
     CK(use_device(device));
@@ -1736,7 +1765,9 @@ extern "C" int hg_run(const float* pcs, const int32_t* batch, long long N_, int 
         std::vector<int> pick(K); std::vector<float> ones(K, 1.f);
         Rng rng(seed ^ 0xABCDEF12345ull);
         // whole blocks from the front of the block order = a random sample of cells
-        const int mb = km_sample <= 0 || km_sample >= N ? nblk : (int)std::min<long long>(nblk, (km_sample + bs - 1) / bs);
+        // (at least K cells: K distinct ones are drawn below)
+        const int mb = km_sample <= 0 || km_sample >= N ? nblk :
+            (int)std::min<long long>(nblk, (std::max<long long>(km_sample, K) + bs - 1) / bs);
         const int Mp = (int)rowoff(mb), M = std::min(N, mb * bs);   // rows, cells
         for (int k = 0; k < K; k++) {  // K distinct random cells (not padding rows)
             int v; bool dup;
@@ -1769,8 +1800,8 @@ extern "C" int hg_run(const float* pcs, const int32_t* batch, long long N_, int 
             if (erows.empty()) erows.push_back(Mp);
             long long total_steps = 0;
             for (int rws : erows) total_steps += (rws + Bt - 1) / Bt;
-            if ((size_t)Mp * d * ss > G.capXs) { CK(dalloc(G.Xs, ((size_t)Mp * d * ss + 3) / 4)); G.capXs = (size_t)Mp * d * ss; }
-            if ((size_t)Bt * K * ss > G.capRs) { CK(dalloc(G.Rs, ((size_t)Bt * K * ss + 3) / 4)); G.capRs = (size_t)Bt * K * ss; }
+            if ((size_t)Mp * d * ss > G.capXs) { G.capXs = 0; CK(dalloc(G.Xs, ((size_t)Mp * d * ss + 3) / 4)); G.capXs = (size_t)Mp * d * ss; }
+            if ((size_t)Bt * K * ss > G.capRs) { G.capRs = 0; CK(dalloc(G.Rs, ((size_t)Bt * K * ss + 3) / 4)); G.capRs = (size_t)Bt * K * ss; }
             std::vector<float> mass(K, 1.f / 65536);     // the initial mass of a centroid
             CK(cudaMemcpy(G.usage, mass.data(), K * sizeof(float), cudaMemcpyHostToDevice));
             CK(cudaMemsetAsync(G.psum, 0, Kd * sizeof(float), 0));
@@ -1832,10 +1863,11 @@ extern "C" int hg_run(const float* pcs, const int32_t* batch, long long N_, int 
             }
             info[1] = std::min(it, km_iters);
         }
-        rows(G.C, nullptr, G.Y, nullptr, K, d, 1);
+        rows(G.C, nullptr, G.Y, nullptr, K, d, 2);  // (not 1: a zero centroid is not bad input)
     }
     int bad; CK(cudaMemcpy(&bad, G.bad, sizeof(int), cudaMemcpyDeviceToHost));
-    if (bad) return -3;
+    if (bad & 1) return -3;
+    if ((bad & 2) && (h16 || half)) return -6;  // a value too large for half precision
     tick(1);
 
     // ---- Harmony
@@ -1942,6 +1974,7 @@ extern "C" int hg_run(const float* pcs, const int32_t* batch, long long N_, int 
                                          G.Yblk + ps * Kd, G.Y, B, K, d, G.Th);
             if (last && final_it) break;
             CK(objective(obj, Np, N));
+            if (!std::isfinite(obj)) return -8;  // a numerical failure: no result
             if (fit) {
                 // Converged? Asked one pass before the end of the iteration (the last pass
                 // has to know whether it writes the result): the objective after this pass
@@ -1949,7 +1982,7 @@ extern "C" int hg_run(const float* pcs, const int32_t* batch, long long N_, int 
                 conv = prev - obj < tol * std::fabs(prev);
                 final_it = conv || it == max_iter;
                 k_ridge<<<tgrid((long long)K * d), 128>>>(G.W, G.O, G.Prb, G.Nb, B, K, d, alpha);
-                if (h16) k_tohalf<<<tgrid((long long)BK * d), 128>>>(G.W, G.Wh, (int)(BK * d));
+                if (h16) k_tohalf<<<tgrid((long long)BK * d), 128>>>(G.W, G.Wh, (long long)BK * d);
             }
             if (last) prev = obj;
         }

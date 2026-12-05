@@ -18,6 +18,8 @@ import threading
 
 import numpy as np
 
+from .._checks import check_float, check_int
+
 __all__ = ['eharmonize_gpu', 'pca_gpu', 'warmup', 'free_gpu_memory',
            'half_precision_supported']
 
@@ -212,6 +214,59 @@ def _wrap_out(out, shape):
     return arr
 
 
+def _check_overlap(src, dst, nbytes):
+    """`out` may be the input itself, but must not overlap it otherwise."""
+    if src.on_device != dst.on_device or src.ptr == dst.ptr:
+        return
+    if src.ptr < dst.ptr + nbytes and dst.ptr < src.ptr + nbytes:
+        raise ValueError('out may be PCs itself, but must not overlap it '
+                         'otherwise')
+
+
+def _caller_streams(*arrays):
+    """
+    The current CuPy / PyTorch streams of the frameworks whose GPU arrays are
+    among `arrays`, where they are not CUDA's legacy default stream. The
+    library queues its work on that stream, which orders itself with the
+    other blocking streams but not with non-blocking ones (PyTorch's own
+    streams are non-blocking).
+    """
+    found = []
+    kinds = {a.kind for a in arrays if a.on_device}
+    if 'cupy' in kinds:
+        import cupy as cp
+        s = cp.cuda.get_current_stream()
+        if s.ptr != 0:
+            found.append(('cupy', s))
+    if 'torch' in kinds:
+        import torch
+        s = torch.cuda.current_stream()
+        if s.cuda_stream != 0:
+            found.append(('torch', s))
+    return found
+
+
+def _order_streams(streams, before):
+    """
+    Before the call (`before`), the default stream waits for what is queued on
+    the caller's streams (such as the work that made the input); after it,
+    the caller's streams wait for the result. With events: the host does not
+    wait.
+    """
+    for kind, s in streams:
+        if kind == 'cupy':
+            import cupy as cp
+            null = cp.cuda.Stream.null
+            ev = cp.cuda.Event(disable_timing=True)
+        else:
+            import torch
+            null = torch.cuda.default_stream(s.device)
+            ev = torch.cuda.Event()
+        first, then = (s, null) if before else (null, s)
+        ev.record(first)
+        then.wait_event(ev)
+
+
 def _batch_codes(batch_labels, num_cells):
     # the same label encoder as the CPU version (no sort of the cells; a
     # pandas Categorical's codes as they are); GPU arrays of labels come to
@@ -322,15 +377,24 @@ def eharmonize_gpu(PCs, batch_labels, *, num_clusters=None, max_iterations=10,
         return_info: also return a dict with iteration counts and, per phase,
                      wall time in seconds (adds GPU syncs; slightly slower).
 
-    With a GPU output the result is queued on CUDA's default stream and the
-    call returns without waiting for it (like CuPy / PyTorch operations do).
+    With a GPU output the call returns without waiting for the result (like
+    CuPy / PyTorch operations do): it is queued on CUDA's default stream, and
+    the caller's current CuPy / PyTorch stream, if another, is made to wait
+    for it (as the default stream first waits for that stream).
+
+    PCs of magnitude 16384 or more are corrected in float32: 'auto' then
+    switches to it, and 'half' raises ValueError (half_transfer is then
+    ignored too).
     """
     src = _wrap(PCs, 'PCs')
     N, d = (int(v) for v in src.obj.shape)
     if N >= 2**31 // 32:
         raise ValueError('too many cells for this implementation')
+    if d < 1:
+        raise ValueError('PCs must have at least one column')
     if out is not None:
         dst = _wrap_out(out, (N, d))
+        _check_overlap(src, dst, N * d * 4)
     dev = [a.device for a in ((src, dst) if out is not None else (src,))
            if a.on_device]
     if device is None:
@@ -343,43 +407,80 @@ def eharmonize_gpu(PCs, batch_labels, *, num_clusters=None, max_iterations=10,
             kind = 'torch-cpu'
         dst = _new(kind, (N, d), device)
     codes, B = _batch_codes(batch_labels, N)
-    K = _default_clusters(N) if num_clusters is None else int(num_clusters)
-    if not 1 <= K < N:
-        raise ValueError('num_clusters must be in [1, num_cells)')
-    if not (0 < block_proportion <= 1 and tolerance > 0 and theta >= 0 and tau >= 0 and
-            0 < alpha < 1 and sigma > 0 and max_iterations >= 1 and
-            max_clustering_iterations >= 1 and num_kmeans_iterations >= 1):
-        raise ValueError('invalid parameter value')
-    if not 0 <= kmeans_epochs <= 1000:
-        raise ValueError('kmeans_epochs must be in [0, 1000]')
+    K = _default_clusters(N) if num_clusters is None else \
+        check_int(num_clusters, 'num_clusters', 1)
+    if K >= N:
+        raise ValueError(f'num_clusters is {K:,}, but must be less than the '
+                         f'number of cells ({N:,})')
+    max_iterations = check_int(max_iterations, 'max_iterations', 1)
+    max_clustering_iterations = check_int(max_clustering_iterations,
+                                          'max_clustering_iterations', 1)
     if max_clustering_iterations < 2:
         raise ValueError('max_clustering_iterations must be at least 2: the '
                          'correction is fitted on one pass and applied in '
                          'the next')
+    num_kmeans_iterations = check_int(num_kmeans_iterations,
+                                      'num_kmeans_iterations', 1)
+    block_proportion = check_float(block_proportion, 'block_proportion',
+                                   lower=0, lower_open=True, upper=1)
+    tolerance = check_float(tolerance, 'tolerance', lower=0, lower_open=True,
+                            allow_inf=True)
+    kmeans_tolerance = check_float(kmeans_tolerance, 'kmeans_tolerance',
+                                   lower=0, lower_open=True, allow_inf=True)
+    kmeans_epochs = check_float(kmeans_epochs, 'kmeans_epochs', lower=0,
+                                lower_open=False, upper=1000)
+    theta = check_float(theta, 'theta', lower=0, lower_open=False)
+    tau = check_float(tau, 'tau', lower=0, lower_open=False)
+    alpha = check_float(alpha, 'alpha', lower=0, lower_open=True, upper=1,
+                        upper_open=True)
+    sigma = check_float(sigma, 'sigma', lower=0, lower_open=True)
+    num_threads = check_int(num_threads, 'num_threads', 1)
+    seed = check_int(seed, 'seed', -2**63, None)
+    kmeans_sample = 500 * K if kmeans_sample is None else \
+        check_int(kmeans_sample, 'kmeans_sample', 0, None)
+    chunk = 0 if correction_chunk is None else \
+        check_int(correction_chunk, 'correction_chunk', 1, None)
     use_half = _use_half(precision, device)
     timings = np.zeros(4, dtype=np.float64)
     info = np.zeros(4, dtype=np.int32)
-    if kmeans_sample is None:
-        kmeans_sample = 500 * K
-    with _lock:
-        rc = _load().hg_run(
-            src.ptr, codes.ctypes.data, N, d, B, K, int(max_iterations),
-            int(max_clustering_iterations), float(block_proportion),
-            float(tolerance), float(theta), float(alpha), float(sigma),
-            int(num_kmeans_iterations), float(kmeans_tolerance),
-            int(kmeans_sample), int(seed) & (2**64 - 1), int(num_threads),
-            int(bool(half_transfer)), int(bool(return_info)), dst.ptr,
-            timings.ctypes.data, info.ctypes.data, int(device),
-            int(src.on_device), int(dst.on_device), float(tau),
-            0 if correction_chunk is None else max(1, int(correction_chunk)),
-            int(use_half), float(kmeans_epochs))
+    streams = _caller_streams(src, dst)
+    _order_streams(streams, before=True)
+    transfer16 = bool(half_transfer)
+    while True:
+        with _lock:
+            rc = _load().hg_run(
+                src.ptr, codes.ctypes.data, N, d, B, K, max_iterations,
+                max_clustering_iterations, block_proportion, tolerance, theta,
+                alpha, sigma, num_kmeans_iterations, kmeans_tolerance,
+                min(kmeans_sample, N), seed & (2**64 - 1), num_threads,
+                int(transfer16), int(bool(return_info)), dst.ptr,
+                timings.ctypes.data, info.ctypes.data, int(device),
+                int(src.on_device), int(dst.on_device), tau, min(chunk, N),
+                int(use_half), kmeans_epochs)
+        if rc == -6:
+            # a value too large for half precision (see HALF_LIMIT)
+            if precision == 'half':
+                raise ValueError(
+                    "PCs has values of magnitude 16384 or more, too large for "
+                    "precision='half'; use 'float32' or 'auto'")
+            use_half = transfer16 = False
+            continue
+        if rc == -3 and transfer16:
+            # maybe only the float16 transfer overflowed: ask the exact data
+            transfer16 = False
+            continue
+        break
     if rc == -3:
         raise ValueError('PCs contains NaN/infinite values or an all-zero row')
     if rc == -5:
         raise ValueError('too many cells for this implementation')
+    if rc == -8:
+        raise FloatingPointError('the objective became NaN or infinite, so '
+                                 'there is no valid result')
     if rc:
         raise RuntimeError(f'harmony_gpu failed (code {rc}; positive = line '
                            f'of the failing CUDA call in harmony_gpu.cu)')
+    _order_streams(streams, before=False)
     if return_info:
         return dst.obj, dict(
             iterations=int(info[0]), kmeans_iterations=int(info[1]),
@@ -442,10 +543,17 @@ def pca_gpu(X, num_PCs=50, *, max_value=None, chunk_size=None,
     var = np.empty(d, np.float32)
     total = ctypes.c_double(0)
     timings = np.zeros(4, dtype=np.float64)
+    streams = _caller_streams(dst)
     for attempt in range(2):
         data = np.ascontiguousarray(X.data, dtype=np.float32)
         indices = np.ascontiguousarray(X.indices, dtype=np.int32)
         indptr = np.ascontiguousarray(X.indptr, dtype=np.int64)
+        # the native code trusts the row pointers to delimit the data
+        if len(indptr) != N + 1 or indptr[0] != 0 or \
+                indptr[-1] > min(len(data), len(indices)) or \
+                np.any(indptr[1:] < indptr[:-1]):
+            raise ValueError('X is not a valid CSR matrix: its row pointers '
+                             'do not delimit its data')
         with _lock:
             rc = _load().hg_pca(
                 data.ctypes.data, indices.ctypes.data, indptr.ctypes.data, N,
@@ -464,6 +572,7 @@ def pca_gpu(X, num_PCs=50, *, max_value=None, chunk_size=None,
     if rc:
         raise RuntimeError(f'pca_gpu failed (code {rc}; positive = line of '
                            f'the failing CUDA call in harmony_gpu.cu)')
+    _order_streams(streams, before=False)
     if return_info:
         return dst.obj, dict(
             components=comps, explained_variance=var,

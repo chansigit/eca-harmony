@@ -120,7 +120,7 @@ or later) with the CPU and the GPU part; pick the file for your Python on the
 [releases page](https://github.com/chansigit/eca-harmony/releases/latest):
 
 ```bash
-pip install https://github.com/chansigit/eca-harmony/releases/download/v0.2.1/eca_harmony-0.2.1-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
+pip install https://github.com/chansigit/eca-harmony/releases/download/v0.2.2/eca_harmony-0.2.2-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
 pip install nvidia-cublas-cu12 nvidia-cusolver-cu12   # for the GPU part, unless CUDA 12 is installed
 ```
 
@@ -133,18 +133,22 @@ To build from source instead:
 ```bash
 pip install .                         # CPU part: C++17 compiler, OpenMP, numpy, scipy, Cython>=3
 ECA_HARMONY_MARCH= pip install .      # portable build, not tuned to this CPU
-                                      # (still uses AVX-512 / AVX2 kernels where the CPU has them)
+                                      # (still uses AVX-512 / AVX2 kernels where the CPU has them,
+                                      # but not half precision, which needs F16C at build time:
+                                      # ECA_HARMONY_MARCH=-march=x86-64-v3 keeps it, as the wheels do)
 
 CUDA_HOME=/usr/local/cuda eca_harmony/gpu/build.sh     # GPU part: CUDA toolkit (nvcc, cuBLAS, cuSOLVER)
 ECA_HARMONY_CUDA_ARCH="80 90" eca_harmony/gpu/build.sh  # for other GPUs than this machine's (compute capability)
 ```
 
-`build.sh` compiles machine code for the GPUs it finds (via `nvidia-smi`), plus
-PTX that any GPU of compute capability 6.0 or later can run. A GPU without
-machine code of its own has the driver compile that PTX on first use: about
-6 s here, after which the driver caches the result in `~/.nv`. That code has
-no fused soft-assignment kernel (see "Why it is fast"), which needs machine
-code for compute capability 7.5 or later, so it runs somewhat slower.
+`build.sh` builds the host code for this CPU, like `pip install .`
+(`ECA_HARMONY_MARCH` applies there too), and machine code for the GPUs it
+finds (via `nvidia-smi`), plus PTX that any GPU of compute capability 6.0 or
+later can run. A GPU without machine code of its own has the driver compile
+that PTX on first use: about 6 s here, after which the driver caches the
+result in `~/.nv`. That code has no fused soft-assignment kernel (see "Why it
+is fast"), which needs machine code for compute capability 7.5 or later, so
+it runs somewhat slower.
 
 At run time the GPU part needs only NumPy; CuPy or PyTorch only if you pass or
 request their arrays.
@@ -183,7 +187,10 @@ eharmonize_gpu(X, batch_labels, out=X)      # corrected in place on the GPU: lea
 
 An input that is already on the GPU never passes through host memory. With a
 GPU output the call returns before the computation has finished (as CuPy and
-PyTorch operations do); synchronize before timing it yourself.
+PyTorch operations do); synchronize before timing it yourself. The work is
+queued on CUDA's default stream; called from another CuPy or PyTorch stream,
+it first waits for what is queued there, and that stream then waits for the
+result, without blocking the host.
 
 ### Main parameters
 
@@ -219,7 +226,9 @@ in float32, and the output is computed from the float32 input.
 
 The result array (200 bytes per cell) comes on top unless the input is
 corrected in place. `precision='auto'` uses half precision where the
-hardware supports it and falls back to float32 otherwise. On the GPU the
+hardware supports it and falls back to float32 otherwise, and also for PCs
+of magnitude 16384 or more, which float16 cannot hold with room to spare
+(`precision='half'` refuses them). On the GPU the
 result differs from float32's by 0.3-3.9%, against 2.8-6.7% between two seeds
 (float32, seeds 0 and 1); the integration metrics do not change.
 

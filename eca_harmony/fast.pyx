@@ -37,7 +37,7 @@ from libcpp.vector cimport vector
 from cpython.ref cimport PyObject
 from cython.operator cimport dereference as deref
 from scipy.linalg.cython_blas cimport sgemm
-from openmp cimport omp_get_wtime
+from openmp cimport omp_get_wtime, omp_get_num_threads
 
 from math import isnan as _py_isnan
 
@@ -209,6 +209,19 @@ def rows_readable(PCs):
             PCs.flags.aligned and (PCs.shape[1] <= 1 or PCs.strides[1] == PCs.itemsize))
 
 
+def team_size(int n):
+    """
+    How many threads an OpenMP parallel region asking for `n` gets here: fewer
+    under OMP_THREAD_LIMIT or inside another parallel region.
+    """
+    cdef int got = 1
+    cdef int* gp = &got
+    with nogil, parallel(num_threads=n):
+        if threadid() == 0:
+            gp[0] = omp_get_num_threads()
+    return got
+
+
 def half_supported():
     """Whether this build can store the working arrays as float16 (needs the F16C instructions)."""
     return bool(FAST_HAVE_F16C)
@@ -230,6 +243,20 @@ cdef inline bint bad_norm(float q) noexcept nogil:
     memcpy(&u, &q, sizeof(float))
     u &= 0x7fffffff
     return u == 0 or u >= 0x7f61b1e6
+
+
+cdef inline float inv_norm(float q) noexcept nogil:
+    # 1 / sqrt(q) for a row's sum of squares, 0 for a zero row: a centroid
+    # whose cells cancel out (or a corrected row that is exactly zero) stays
+    # zero instead of becoming NaN, and is then equally far from every cell
+    return <float> 1 / sqrt(q) if q > 0 else 0
+
+
+cdef inline bint finite64(double x) noexcept nogil:
+    # (on the bits: under -ffast-math a comparison may assume x is finite)
+    cdef unsigned long long u
+    memcpy(&u, &x, sizeof(double))
+    return (u >> 52 & 0x7ff) != 0x7ff
 
 
 cdef inline unsigned long long permute(unsigned long long i, unsigned long long n,
@@ -358,23 +385,25 @@ def prepare(PCs, const int[::1] batch, const int B,
             const int bs, const unsigned long long seed, int[::1] order,
             int[::1] lab, float[:, ::1] P, unsigned short[:, ::1] Ph,
             float[:, ::1] Z, unsigned short[:, ::1] Zh, const bint h16,
-            const int num_threads):
+            const float half_limit, const int num_threads):
     """
     Build the block order (`order[p]` = original index of the cell at position
     `p`, `lab[p]` = its batch) and fill, in that order, the copy of the PCs and
     the row-normalised PCs: `P` and `Z`, or `Ph` and `Zh` as float16 if `h16`.
     `PCs`: a 2D float32 or float64 array whose rows are contiguous (see
     `rows_readable`); it is read where it is. Returns 0, or 1 if a row of PCs
-    is all zero or not finite.
+    is all zero or not finite; with `h16`, plus 2 if a value's magnitude is
+    `half_limit` or more (then the float16 arrays are not usable).
     """
     cdef int N = PCs.shape[0], d = PCs.shape[1]
     cdef const char* base = <const char*> <size_t> PCs.ctypes.data
     cdef ptrdiff_t step = PCs.strides[0]
     cdef bint dbl = PCs.dtype.itemsize == 8
-    cdef int nblk = (N + bs - 1) / bs
+    # (block counts in 64 bits: N + bs can pass 2**31)
+    cdef int nblk = <int> ((<long long> N + bs - 1) / bs)
     cdef int i, j, p, q, s, e, b, k, bad = 0, half = 1
     cdef unsigned long long key = mix(seed * <unsigned long long> 0x2545F4914F6CDD1D + 1234567)
-    cdef float norm
+    cdef float norm, amax
     cdef int* perm = <int*> malloc(<size_t> N * sizeof(int))
     cdef int* cur
     cdef float* row
@@ -417,8 +446,13 @@ def prepare(PCs, const int[::1] batch, const int B,
                     norm = norm + row[j] * row[j]
                 if bad_norm(norm):
                     bad |= 1
-                norm = <float> 1 / sqrt(norm)
+                norm = inv_norm(norm)
                 if h16:
+                    amax = 0
+                    for j in range(d):
+                        amax = max(amax, abs(row[j]))
+                    if amax >= half_limit:
+                        bad |= 2
                     float_to_half(&Ph[p, 0], row, d)
                     for j in range(d):
                         zrow[j] = row[j] * norm
@@ -487,7 +521,7 @@ def kmeans(const float[:, ::1] X, float[:, ::1] Y, const int max_iter, const flo
     cdef int M = X.shape[0], d = X.shape[1], K = Y.shape[0], T = num_threads
     cdef int kl = kernel_level()
     cdef int Kp = gk_pad(kl, K) if kl else K
-    cdef int CH = 256, nch = (M + CH - 1) / CH
+    cdef int CH = 256, nch = <int> ((<long long> M + CH - 1) / CH)
     cdef int i, j, k, t, ch, s, n, a, it = 0, q
     cdef float m, v, one = 1
     cdef double tot, old = -1
@@ -793,7 +827,7 @@ def run(PCs, const float[:, ::1] P, const unsigned short[:, ::1] Ph,
     cdef const char* base = <const char*> <size_t> PCs.ctypes.data
     cdef ptrdiff_t step = PCs.strides[0]
     cdef bint dbl = PCs.dtype.itemsize == 8
-    cdef int nblk = (N + bs - 1) / bs, T = num_threads
+    cdef int nblk = <int> ((<long long> N + bs - 1) / bs), T = num_threads
     cdef int CH = max(32, min(256, bs / (4 * T)))
     # kl: the kernels in use (see mm_dot). With them a thread's chunk of R has
     # its rows padded to Kp floats, so that they start on vector boundaries,
@@ -803,7 +837,7 @@ def run(PCs, const float[:, ::1] P, const unsigned short[:, ::1] Ph,
     cdef int asz = d * Kp
     cdef float c = <float> 2 / sigma, cinv = sigma / 2
     cdef int i, j, k, b, q, q2, t, s, e, n, m, s0, e0, nch, nq, ci, it = 0, npass, \
-        conv = 0, final = 0, ch, chs, r0, r1, bb, cur, slot, last, tpass, ndone
+        conv = 0, final = 0, nonfinite = 0, ch, chs, r0, r1, bb, cur, slot, last, tpass, ndone
     cdef float norm, inv, a, x, ks, es, kms, ens, tot, lam, f, o, ex, cs_k, mx
     cdef double obj = 0, prev = 0, tl = omp_get_wtime(), tn
     cdef float* r
@@ -837,8 +871,9 @@ def run(PCs, const float[:, ::1] P, const unsigned short[:, ::1] Ph,
     cdef float[:, ::1] Ynew = np.zeros((T, asz), np.float32)   # ... with the corrected Z
     cdef float[:, ::1] Yt = _aligned((d, Kp), zero=True)
     cdef float[:, ::1] Tt = np.zeros((B, asz), np.float32)     # per batch, R^T P
-    # (a spare batch at the end: the AVX2 kernel reads a few floats past a row of W)
-    cdef float[:, :, ::1] W = np.zeros((B + 1, K, d), np.float32)
+    # (spare batches at the end, at least 8 floats: the AVX2 kernel reads up
+    # to 7 floats past a row of W)
+    cdef float[:, :, ::1] W = np.zeros((B + 1 + 8 // (K * d), K, d), np.float32)
     cdef float[:, ::1] icpt = np.zeros((K, d), np.float32)
     cdef float[::1] cs = np.zeros(K, np.float32)
     cdef float[::1] Nb = np.zeros(B, np.float32)
@@ -885,7 +920,7 @@ def run(PCs, const float[:, ::1] P, const unsigned short[:, ::1] Ph,
             norm = 0
             for j in range(d):
                 norm = norm + Y[i, j] * Y[i, j]
-            norm = <float> 1 / sqrt(norm)
+            norm = inv_norm(norm)
             for j in range(d):
                 Y[i, j] = Y[i, j] * norm
                 Yt[j, i] = c * Y[i, j]
@@ -912,7 +947,7 @@ def run(PCs, const float[:, ::1] P, const unsigned short[:, ::1] Ph,
                     # the last, and as many for every thread as the block allows
                     # (151 chunks of 256 cells for 10 threads: one thread takes
                     # 16, and the other nine wait for it)
-                    nch = (e0 - s0 + CH - 1) / CH
+                    nch = (e0 - s0 + CH - 1) / CH   # (a block: far below 2**31)
                     nch = (nch + T - 1) / T * T
                     chs = (e0 - s0 + nch - 1) / nch
                     nch = (e0 - s0 + chs - 1) / chs
@@ -1063,7 +1098,7 @@ def run(PCs, const float[:, ::1] P, const unsigned short[:, ::1] Ph,
                                         norm = 0
                                         for j in range(d):
                                             norm = norm + r[j] * r[j]
-                                        norm = <float> 1 / sqrt(norm)
+                                        norm = inv_norm(norm)
                                         for j in range(d):
                                             r[j] = r[j] * norm
                                     if h16:
@@ -1106,7 +1141,7 @@ def run(PCs, const float[:, ::1] P, const unsigned short[:, ::1] Ph,
                                 Ysum[k, j] = tot
                                 norm = norm + tot * tot
                             if it > 0:
-                                norm = <float> 1 / sqrt(norm)
+                                norm = inv_norm(norm)
                                 for j in range(d):
                                     Y[k, j] = Ysum[k, j] * norm
                                     Yt[j, k] = c * Y[k, j]
@@ -1150,7 +1185,7 @@ def run(PCs, const float[:, ::1] P, const unsigned short[:, ::1] Ph,
                         for j in range(d):
                             Ysum[k, j] *= f
                             norm = norm + Ysum[k, j] * Ysum[k, j]
-                        norm = <float> 1 / sqrt(norm)
+                        norm = inv_norm(norm)
                         for j in range(d):
                             Y[k, j] = Ysum[k, j] * norm
                             Yt[j, k] = c * Y[k, j]
@@ -1167,6 +1202,11 @@ def run(PCs, const float[:, ::1] P, const unsigned short[:, ::1] Ph,
                 for b in range(B):
                     obj += sigma * th[b] * diversity_row(&O[b, 0], &cs[0], Prb[b], K)
                 tn = omp_get_wtime(); tm[3] += tn - tl; tl = tn
+                if not finite64(obj):
+                    # (a numerical failure: the caller raises rather than
+                    # return what is in `out`)
+                    nonfinite = 1
+                    break
                 if not tpass:
                     # `prev`: after the initial assignment, then after each
                     # iteration's last pass
@@ -1213,6 +1253,8 @@ def run(PCs, const float[:, ::1] P, const unsigned short[:, ::1] Ph,
                                 W[b, k, j] = f * (W[b, k, j] - O[b, k] * icpt[k, j])
                 tn = omp_get_wtime(); tm[4] += tn - tl; tl = tn
 
+            if nonfinite:
+                break
             if it == 0:
                 continue
             if final:
@@ -1226,8 +1268,8 @@ def run(PCs, const float[:, ::1] P, const unsigned short[:, ::1] Ph,
                         tot = tot + Yblk[q, k, j]
                     Ysum[k, j] = tot
                     norm = norm + tot * tot
-                norm = <float> 1 / sqrt(norm)
+                norm = inv_norm(norm)
                 for j in range(d):
                     Y[k, j] = Ysum[k, j] * norm
                     Yt[j, k] = c * Y[k, j]
-    return min(it, max_iter), bool(conv)
+    return min(it, max_iter), bool(conv), not nonfinite

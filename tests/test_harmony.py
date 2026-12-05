@@ -467,3 +467,118 @@ def test_emeans_and_lloyd_initialisation():
         assert knn_purity(Z, celltype) > 0.95 and knn_purity(Z, batch) < 0.85
     with pytest.raises(ValueError):
         eharmonize(PCs, batch, kmeans_epochs=-1)
+
+
+@pytest.mark.parametrize('name,value', [
+    ('sigma', np.nan), ('sigma', np.inf), ('sigma', 1e-100), ('theta', np.nan),
+    ('theta', 1e39), ('tau', np.nan), ('alpha', np.nan), ('alpha', 0.9999999999),
+    ('tolerance', np.nan), ('kmeans_tolerance', np.nan), ('block_proportion', np.nan),
+    ('kmeans_epochs', np.nan), ('max_iterations', 2**32), ('num_clusters', 2**32),
+    ('kmeans_sample', -1)])
+def test_fast_refuses_bad_parameters(name, value):
+    # NaN passed the old range checks, and values that only fail as float32
+    # (1e-100 -> 0, 1e39 -> inf, 0.9999999999 -> 1) or as a C int (2**32 -> 0)
+    # left the output unwritten or invalid
+    from eca_harmony import eharmonize
+    PCs, batch, _ = make_data(n_per=300)
+    with pytest.raises(ValueError):
+        eharmonize(PCs, batch, **{name: value})
+
+
+def test_fast_infinite_tolerance():
+    from eca_harmony import eharmonize
+    PCs, batch, _ = make_data(n_per=300)
+    Z, info = eharmonize(PCs, batch, tolerance=np.inf, kmeans_epochs=0,
+                         kmeans_tolerance=np.inf, return_info=True)
+    # (Lloyd's algorithm compares two losses: it stops after its second iteration)
+    assert info['iterations'] == 1 and info['kmeans_iterations'] == 2
+    assert np.isfinite(Z).all()
+
+
+def test_fast_values_too_large_for_half():
+    from eca_harmony import eharmonize, fast
+    if not fast.half_supported():
+        pytest.skip('no F16C')
+    PCs, batch, _ = make_data(n_per=300)
+    big = PCs * np.float32(1e4)                # up to ~1e5: float16 overflows
+    Z, info = eharmonize(big, batch, return_info=True)
+    assert info['precision'] == 'float32' and np.isfinite(Z).all()
+    assert np.array_equal(Z, eharmonize(big, batch, precision='float32'))
+    with pytest.raises(ValueError):
+        eharmonize(big, batch, precision='half')
+    below = PCs * np.float32(16000 / np.abs(PCs).max())
+    Z, info = eharmonize(below, batch, return_info=True)
+    assert info['precision'] == 'half' and np.isfinite(Z).all()
+
+
+def test_fast_zero_centroid():
+    # one cluster whose cells cancel out: its centroid has no direction
+    from eca_harmony import eharmonize
+    X = np.array([[-1.], [1.]], np.float32)
+    for precision in ('float32', 'auto'):
+        out = np.full_like(X, 1234)
+        Z = eharmonize(X, np.zeros(2, int), max_iterations=1, num_threads=1,
+                       precision=precision, out=out)
+        assert np.array_equal(Z, X)            # one batch: nothing to correct
+
+
+def test_fast_out_overlapping_with_another_row_step():
+    from eca_harmony import eharmonize
+    base = np.random.default_rng(0).normal(size=(120, 5)).astype(np.float32)
+    with pytest.raises(ValueError):            # the same start, other rows
+        eharmonize(base[::2], np.arange(60) % 3, out=base[:60])
+
+
+def test_factorize_integer_extremes():
+    from eca_harmony._labels import factorize
+    for dtype in (np.int8, np.uint8, np.int16, np.int32, np.int64, np.uint64):
+        lo, hi = np.iinfo(dtype).min, np.iinfo(dtype).max
+        codes, n = factorize(np.array([hi, lo, hi], dtype))
+        assert n == 2 and codes.tolist() == [1, 0, 1], dtype
+        codes, n = factorize(np.array([hi, hi - 2, hi - 1], dtype))   # dense path
+        assert n == 3 and codes.tolist() == [2, 0, 1], dtype
+
+
+def test_import_keeps_cpu_affinity():
+    import os, subprocess, sys
+    import eca_harmony
+    if not hasattr(os, 'sched_setaffinity'):
+        pytest.skip('Linux only')
+    cpu = min(os.sched_getaffinity(0))
+    code = (f'import os; os.sched_setaffinity(0, {{{cpu}}}); import eca_harmony; '
+            f'print(sorted(os.sched_getaffinity(0)))')
+    env = dict(os.environ, PYTHONPATH=os.path.dirname(os.path.dirname(eca_harmony.__file__)))
+    out = subprocess.run([sys.executable, '-c', code], env=env, capture_output=True,
+                         text=True, check=True).stdout
+    assert out.strip() == f'[{cpu}]'
+
+
+def test_blas_limits_restored_after_overlapping_calls():
+    from eca_harmony import api
+    from eca_harmony.threadpoolctl import _loaded_libraries
+    blas = [lib for lib in _loaded_libraries() if lib.user_api == 'blas']
+    if not blas:
+        pytest.skip('no BLAS library found')
+    before = [lib.get() for lib in blas]
+    first, second = api._single_threaded_blas(4), api._single_threaded_blas(4)
+    first.__enter__(); second.__enter__()
+    first.__exit__(None, None, None)           # the first call ends first
+    assert all(lib.get() == 1 for lib in blas)  # the second still runs limited
+    second.__exit__(None, None, None)
+    assert [lib.get() for lib in blas] == before
+
+
+def test_reference_under_an_openmp_thread_limit():
+    # the k-means of brisc_harmonize splits the cells among the threads it asks
+    # for: with fewer it crashed
+    import os, subprocess, sys
+    import eca_harmony
+    code = ('import numpy as np; from eca_harmony.api import brisc_harmonize; '
+            'rng = np.random.default_rng(0); X = rng.normal(size=(5000, 10)); '
+            'Z = brisc_harmonize(X, np.arange(5000) % 4, num_threads=4); '
+            'print(bool(np.isfinite(Z).all()))')
+    env = dict(os.environ, OMP_THREAD_LIMIT='1',
+               PYTHONPATH=os.path.dirname(os.path.dirname(eca_harmony.__file__)))
+    run = subprocess.run([sys.executable, '-c', code], env=env, capture_output=True,
+                         text=True, timeout=300)
+    assert run.returncode == 0 and run.stdout.strip() == 'True', run.stderr[-500:]

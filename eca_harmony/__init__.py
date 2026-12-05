@@ -14,12 +14,16 @@ import os
 from .threadpoolctl import brisc_blas, threadpool_limits
 
 # On Linux with thread pinning enabled, MKL BLAS narrows the thread affinity
-# mask to one core when first executed; run a BLAS call, then re-expand it
-# (same workaround as brisc/__init__.py).
+# mask to one core when first executed; run a BLAS call, then put back the
+# mask from before it (brisc/__init__.py widens it to every CPU instead, which
+# undid a mask the user had set, e.g. with taskset)
 if hasattr(os, 'sched_setaffinity'):
     import numpy as _np
+    _affinity = os.sched_getaffinity(0)
     _np.linalg.svd([[0]])
-    os.sched_setaffinity(0, range(os.cpu_count()))
+    if os.sched_getaffinity(0) != _affinity:
+        os.sched_setaffinity(0, _affinity)
+    del _affinity
 
 from .api import eharmonize
 

@@ -9,9 +9,10 @@ tests and is reachable as `eca_harmony._brisc.harmonize`.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import sys
-from typing import Any
+import threading
 
 import numpy as np
 
@@ -20,12 +21,16 @@ from .cyutils import NumaBuffer
 from .brisc_kernel import harmony, normalize_rows
 from .kmeans import kmeans
 from . import fast as _fast
+from ._checks import check_int as _check_int, check_float as _check_float
 from ._labels import factorize as _factorize
 
 __all__ = ['eharmonize', 'brisc_harmonize', 'numa_zeros']
 
 # cells per cluster that the first assignment pass of `eharmonize` looks at
 _FIRST_PASS_CELLS_PER_CLUSTER = 300
+# half precision only for PCs below this in magnitude: the float16 copies of
+# the PCs and (on the GPU) the corrections, up to twice as large, stay finite
+HALF_LIMIT = 16384.0
 
 
 def numa_zeros(shape, dtype=np.float64, *, num_threads: int) -> np.ndarray:
@@ -36,32 +41,32 @@ def numa_zeros(shape, dtype=np.float64, *, num_threads: int) -> np.ndarray:
                       buffer=NumaBuffer(num_bytes, num_threads))
 
 
-def _check_int(value: Any, name: str, lower: int) -> int:
-    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
-        raise TypeError(f'{name} must be an integer, but has type '
-                        f'{type(value).__name__!r}')
-    if value < lower:
-        raise ValueError(f'{name} is {value:,}, but must be ≥ {lower:,}')
-    return int(value)
+# The kernels call the BLAS from their own threads, so it is limited to one
+# thread for the duration of a call. Calls from several Python threads may
+# overlap: the limits are taken by the first to start and given back when the
+# last one ends, in the reverse order they were set, which restores the state
+# from before the first.
+_limits_lock = threading.Lock()
+_limits_active: list = []
+_limits_users = 0
 
 
-def _check_float(value: Any, name: str, *, lower: float,
-                 lower_open: bool, upper: float | None = None,
-                 upper_open: bool = False) -> float:
-    if isinstance(value, bool) or \
-            not isinstance(value, (int, float, np.integer, np.floating)):
-        raise TypeError(f'{name} must be a number, but has type '
-                        f'{type(value).__name__!r}')
-    value = float(value)
-    if value < lower or (lower_open and value == lower) or \
-            (upper is not None and
-             (value > upper or (upper_open and value == upper))):
-        lo = '(' if lower_open else '['
-        hi = ')' if upper_open else ']'
-        raise ValueError(f'{name} is {value}, but must be in '
-                         f'{lo}{lower}, {upper if upper is not None else "∞"}'
-                         f'{hi}')
-    return value
+@contextlib.contextmanager
+def _single_threaded_blas(num_threads: int):
+    global _limits_users
+    with _limits_lock:
+        _limits_active.append(threadpool_limits(
+            1, user_api=None if num_threads == 1 else 'blas'))
+        _limits_users += 1
+    try:
+        yield
+    finally:
+        with _limits_lock:
+            _limits_users -= 1
+            if not _limits_users:
+                for limits in reversed(_limits_active):
+                    limits.__exit__(None, None, None)
+                _limits_active.clear()
 
 
 def _signed64(seed: int) -> int:
@@ -168,6 +173,8 @@ def eharmonize(PCs: np.ndarray,
     num_cells, num_PCs = PCs.shape
     if num_cells >= 2**31 - 1:
         raise ValueError('too many cells')
+    if num_PCs < 1:
+        raise ValueError('PCs must have at least one column')
     codes, num_batches = _factorize(batch_labels)
     if len(codes) != num_cells:
         raise ValueError(f'batch_labels must be 1D with length {num_cells:,} '
@@ -185,9 +192,10 @@ def eharmonize(PCs: np.ndarray,
                                        'num_kmeans_iterations', 1)
     block_proportion = _check_float(block_proportion, 'block_proportion',
                                     lower=0, lower_open=True, upper=1)
-    tolerance = _check_float(tolerance, 'tolerance', lower=0, lower_open=True)
+    tolerance = _check_float(tolerance, 'tolerance', lower=0, lower_open=True,
+                             allow_inf=True)
     kmeans_tolerance = _check_float(kmeans_tolerance, 'kmeans_tolerance',
-                                    lower=0, lower_open=True)
+                                    lower=0, lower_open=True, allow_inf=True)
     kmeans_epochs = _check_float(kmeans_epochs, 'kmeans_epochs', lower=0,
                                  lower_open=False, upper=1000)
     theta = _check_float(theta, 'theta', lower=0, lower_open=False)
@@ -195,14 +203,17 @@ def eharmonize(PCs: np.ndarray,
     alpha = _check_float(alpha, 'alpha', lower=0, lower_open=True, upper=1,
                          upper_open=True)
     sigma = _check_float(sigma, 'sigma', lower=0, lower_open=True)
-    seed = _check_int(seed, 'seed', -2**63)
+    seed = _check_int(seed, 'seed', -2**63, None)
     if out is not None:
         if not (isinstance(out, np.ndarray) and out.dtype == np.float32 and
                 out.flags.c_contiguous and out.flags.writeable and
                 out.shape == PCs.shape):
             raise ValueError(f'out must be a writeable C-contiguous float32 '
                              f'array of shape {PCs.shape}')
-        same = out.ctypes.data == PCs.ctypes.data
+        # in place only if out is PCs element for element: the same start,
+        # type and row step (out's rows are contiguous)
+        same = out.ctypes.data == PCs.ctypes.data and \
+            PCs.dtype == np.float32 and PCs.strides == out.strides
         if not same and np.may_share_memory(out, PCs):
             raise ValueError('out may be PCs itself, but must not overlap it '
                              'otherwise')
@@ -226,7 +237,7 @@ def eharmonize(PCs: np.ndarray,
                             int(np.ceil(num_cells * block_proportion))))
     if kmeans_sample is None:
         kmeans_sample = 500 * num_clusters
-    kmeans_sample = _check_int(kmeans_sample, 'kmeans_sample', 0)
+    kmeans_sample = _check_int(kmeans_sample, 'kmeans_sample', 0, None)
 
     if precision not in ('float32', 'half', 'auto'):
         raise ValueError("precision must be 'float32', 'half' or 'auto'")
@@ -240,15 +251,28 @@ def eharmonize(PCs: np.ndarray,
     lab = np.empty(num_cells, np.int32)
     none32, none16 = np.empty((1, 1), np.float32), np.empty((1, 1), np.uint16)
     shape = num_cells, num_PCs
-    P, Z = (none32, none32) if half else \
-        (np.empty(shape, np.float32), np.empty(shape, np.float32))
-    Ph, Zh = (np.empty(shape, np.uint16), np.empty(shape, np.uint16)) \
-        if half else (none16, none16)
+    while True:
+        P, Z = (none32, none32) if half else \
+            (np.empty(shape, np.float32), np.empty(shape, np.float32))
+        Ph, Zh = (np.empty(shape, np.uint16), np.empty(shape, np.uint16)) \
+            if half else (none16, none16)
+        bad = _fast.prepare(PCs, codes, num_batches, block_size, seed % 2**64,
+                            order, lab, P, Ph, Z, Zh, half, HALF_LIMIT,
+                            num_threads)
+        if bad & 1:
+            raise ValueError('PCs contains NaN/infinite values or an all-zero '
+                             'row')
+        if not bad & 2:
+            break
+        # a value too large for half precision: float32 instead
+        if precision == 'half':
+            raise ValueError(f'PCs has values of magnitude {HALF_LIMIT:g} or '
+                             f'more, too large for precision=\'half\'; use '
+                             f'\'float32\' or \'auto\'')
+        half = False
+        del P, Z, Ph, Zh
     if out is None:
         out = np.empty(shape, np.float32)
-    if _fast.prepare(PCs, codes, num_batches, block_size, seed % 2**64, order,
-                     lab, P, Ph, Z, Zh, half, num_threads):
-        raise ValueError('PCs contains NaN/infinite values or an all-zero row')
     # the first, penalty-free assignment pass only has to estimate the cluster
     # sizes and centroids: on as many blocks as hold this many cells per cluster
     first_blocks = int(np.ceil(_FIRST_PASS_CELLS_PER_CLUSTER * num_clusters /
@@ -264,7 +288,7 @@ def eharmonize(PCs: np.ndarray,
             if half else np.ascontiguousarray(Z[::step])
     Y = np.empty((num_clusters, num_PCs), dtype=np.float32)
     # (the BLAS, where it is used, is called from the kernel's own threads)
-    with threadpool_limits(1, user_api=None if num_threads == 1 else 'blas'):
+    with _single_threaded_blas(num_threads):
         if kmeans_epochs > 0:
             # e-means: moving-average centroids updated batch by batch
             _fast.emeans(sample, Y, kmeans_epochs, seed % 2**64,
@@ -272,14 +296,22 @@ def eharmonize(PCs: np.ndarray,
             kmeans_iterations = kmeans_epochs
         else:
             kmeans_iterations = _fast.kmeans(
-                sample, Y, num_kmeans_iterations, kmeans_tolerance, seed % 2**64,
-                min(num_threads, len(sample)))
+                sample, Y, num_kmeans_iterations, min(kmeans_tolerance, 3e38),
+                seed % 2**64, min(num_threads, len(sample)))
+        del sample  # (with half precision, a float32 copy of part or all of Z)
         timings = np.zeros(5)
-        iterations, converged = _fast.run(
+        iterations, converged, finite = _fast.run(
             PCs, P, Ph, Z, Zh, half, order, lab, Y, out, num_batches,
-            block_size, max_iterations, max_clustering_iterations, tolerance,
-            theta, tau, alpha, sigma, first_blocks, num_threads, bool(verbose),
-            timings)
+            block_size, max_iterations, max_clustering_iterations,
+            # (an infinite tolerance as a finite one: fast.pyx is built with
+            # -ffast-math, which assumes no infinities)
+            min(tolerance, 3e38), theta, tau, alpha, sigma, first_blocks,
+            num_threads, bool(verbose), timings)
+    if not finite:
+        raise FloatingPointError(
+            'the objective became NaN or infinite, so the result is not '
+            'valid' + (' (and PCs, corrected in place, has been partly '
+                       'overwritten)' if out is PCs_given else ''))
     if return_info:
         names = 'setup', 'penalty', 'clustering', 'objective', 'ridge'
         return out, dict(iterations=iterations, converged=converged,
@@ -359,6 +391,8 @@ def brisc_harmonize(PCs: np.ndarray,
     if PCs.ndim != 2:
         raise ValueError(f'PCs must be 2D, but has {PCs.ndim} dimensions')
     num_cells, num_PCs = PCs.shape
+    if num_PCs < 1:
+        raise ValueError('PCs must have at least one column')
     if not np.isfinite(PCs).all():
         raise ValueError('PCs contains NaN or infinite values')
 
@@ -378,7 +412,7 @@ def brisc_harmonize(PCs: np.ndarray,
     num_kmeans_iterations = _check_int(num_kmeans_iterations,
                                        'num_kmeans_iterations', 1)
     kmeans_tolerance = _check_float(kmeans_tolerance, 'kmeans_tolerance',
-                                    lower=0, lower_open=True)
+                                    lower=0, lower_open=True, allow_inf=True)
     num_init_iterations = _check_int(num_init_iterations,
                                      'num_init_iterations', 1)
     oversampling_factor = _check_float(oversampling_factor,
@@ -392,13 +426,14 @@ def brisc_harmonize(PCs: np.ndarray,
                                            'max_clustering_iterations', 1)
     block_proportion = _check_float(block_proportion, 'block_proportion',
                                     lower=0, lower_open=True, upper=1)
-    tolerance = _check_float(tolerance, 'tolerance', lower=0, lower_open=True)
+    tolerance = _check_float(tolerance, 'tolerance', lower=0, lower_open=True,
+                             allow_inf=True)
     if early_stopping and max_clustering_iterations < 4:
         raise ValueError('max_clustering_iterations must be ≥ 4 when '
                          'early_stopping=True')
     clustering_tolerance = _check_float(clustering_tolerance,
                                         'clustering_tolerance', lower=0,
-                                        lower_open=True)
+                                        lower_open=True, allow_inf=True)
     theta = _check_float(theta, 'theta', lower=0, lower_open=False)
     tau = _check_float(tau, 'tau', lower=0, lower_open=False)
     alpha = _check_float(alpha, 'alpha', lower=0, lower_open=True, upper=1,
@@ -413,7 +448,7 @@ def brisc_harmonize(PCs: np.ndarray,
         if chunk_size_Harmony % 16:
             raise ValueError(f'chunk_size_Harmony is {chunk_size_Harmony:,}, '
                              f'but must be a multiple of 16')
-    seed = _check_int(seed, 'seed', -2**63)
+    seed = _check_int(seed, 'seed', -2**63, None)
 
     # Threads
     if num_threads is None or num_threads == -1:
@@ -422,6 +457,10 @@ def brisc_harmonize(PCs: np.ndarray,
         num_threads = _check_int(num_threads, 'num_threads', 1)
     if num_threads > 64 and brisc_blas() == 'openblas':
         num_threads = 64  # OpenBLAS can't handle more
+    # The k-means code splits the cells among the threads it asked for; with
+    # fewer (OMP_THREAD_LIMIT, nested parallelism) it would skip cells and
+    # index missing per-thread buffers, so ask for no more than a team gets
+    num_threads = _fast.team_size(num_threads)
 
     # Size-dependent defaults/bounds
     if num_clusters is None:
@@ -455,7 +494,7 @@ def brisc_harmonize(PCs: np.ndarray,
     # iteration, so after an odd number of iterations the result is in `Y_new`.
     Y = np.empty((num_clusters, num_PCs), dtype=np.float32)
     Y_new = np.empty((num_clusters, num_PCs), dtype=np.float32)
-    with threadpool_limits(1, user_api=None if num_threads == 1 else 'blas'):
+    with _single_threaded_blas(num_threads):
         iterations_until_convergence = kmeans(
             X=Z, cluster_labels=cluster_labels, centroids=Y,
             centroids_new=Y_new,
@@ -475,7 +514,7 @@ def brisc_harmonize(PCs: np.ndarray,
 
     # Harmony: overwrites Z in place with the corrected embedding
     num_threads = min(num_threads, num_cells)
-    with threadpool_limits(1, user_api=None if num_threads == 1 else 'blas'):
+    with _single_threaded_blas(num_threads):
         harmony(PCs=PCs, Z=Z, Y=Y, batch_labels=batch_labels,
                 num_batches=num_batches, max_iterations=max_iterations,
                 max_clustering_iterations=max_clustering_iterations,

@@ -345,3 +345,109 @@ def test_gpu_needs_two_clustering_passes():
     with pytest.raises(ValueError):
         harmonize_gpu(PCs, batch, max_clustering_iterations=1)
     assert np.isfinite(harmonize_gpu(PCs, batch, max_clustering_iterations=3)).all()
+
+
+@pytest.mark.parametrize('name,value', [
+    ('sigma', np.nan), ('sigma', 1e-100), ('theta', np.nan), ('tau', np.inf),
+    ('kmeans_tolerance', np.nan), ('max_iterations', 2**32), ('kmeans_sample', -1),
+    ('num_threads', 0), ('num_clusters', 2.5)])
+def test_gpu_refuses_bad_parameters(name, value):
+    # max_iterations=2**32 became 0 through ctypes: no correction at all
+    PCs, batch, _ = make_data(n_per=300)
+    with pytest.raises((ValueError, TypeError)):
+        harmonize_gpu(PCs, batch, **{name: value})
+
+
+def test_gpu_no_pcs():
+    with pytest.raises(ValueError):            # was a division by zero
+        harmonize_gpu(np.zeros((2, 0), np.float32), np.array([0, 1]))
+
+
+def _run_python(code, timeout=120, **env):
+    import subprocess
+    env = dict(os.environ, PYTHONPATH=os.path.dirname(os.path.dirname(eca_harmony.__file__)), **env)
+    return subprocess.run([sys.executable, '-c', code], env=env, capture_output=True,
+                          text=True, timeout=timeout)
+
+
+def test_gpu_kmeans_sample_smaller_than_the_clusters():
+    # the sampled blocks held fewer cells than clusters: the draw of distinct
+    # initial cells never ended (in a process of its own, in case it hangs)
+    run = _run_python(
+        'import numpy as np; from eca_harmony.gpu import eharmonize_gpu; '
+        'X = np.random.default_rng(0).normal(size=(1000, 10)).astype(np.float32); '
+        'Z = eharmonize_gpu(X, np.arange(1000) % 2, num_clusters=20, '
+        'block_proportion=0.01, kmeans_sample=5); print(bool(np.isfinite(Z).all()))', timeout=60)
+    assert run.returncode == 0 and run.stdout.strip() == 'True', run.stderr[-500:]
+
+
+def test_gpu_values_too_large_for_half():
+    PCs, batch, _ = make_data(n_per=300)
+    big = PCs * np.float32(1e4)
+    Z, info = harmonize_gpu(big, batch, return_info=True)
+    assert info['precision'] == 'float32' and np.isfinite(Z).all()
+    assert rel(Z, harmonize_gpu(big, batch, precision='float32')) < 1e-4
+    with pytest.raises(ValueError):
+        harmonize_gpu(big, batch, precision='half')
+    Z, info = harmonize_gpu(big, batch, half_transfer=True, return_info=True)
+    assert np.isfinite(Z).all() and not info['half_transfer']
+    from eca_harmony.gpu import half_precision_supported
+    below = PCs * np.float32(16000 / np.abs(PCs).max())
+    assert harmonize_gpu(below, batch, return_info=True)[1]['precision'] == \
+        ('half' if half_precision_supported() else 'float32')
+
+
+def test_gpu_zero_centroid():
+    X = np.array([[-1.], [1.]], np.float32)    # was reported as invalid input
+    assert np.array_equal(harmonize_gpu(X, np.zeros(2, int), max_iterations=1), X)
+
+
+def test_gpu_out_overlapping_input():
+    base = np.random.default_rng(0).normal(size=(1001, 10)).astype(np.float32)
+    with pytest.raises(ValueError):
+        harmonize_gpu(base[:1000], np.arange(1000) % 2, out=base[1:])
+
+
+def test_gpu_on_a_nonblocking_cupy_stream():
+    # the input made and the result used on the caller's (non-blocking) stream:
+    # the library's work on the default stream has to be ordered with it
+    cp = pytest.importorskip('cupy')
+    rng = np.random.default_rng(0)
+    N = 300_000
+    X = rng.normal(size=(N, 50)).astype(np.float32); X[: N // 2] += 1
+    b = np.arange(N) % 7
+    Xg = cp.asarray(X)
+    s = cp.cuda.Stream(non_blocking=True)
+    for r in range(3):
+        ref = cp.asnumpy(harmonize_gpu(Xg * (1 + 0.25 * r), b, seed=r))
+        with s:
+            W = Xg * (1 + 0.25 * r)
+            for _ in range(20):
+                W = W * 1.0
+            Q = harmonize_gpu(W, b, seed=r) * 1.0
+            s.synchronize()
+        assert np.abs(cp.asnumpy(Q) - ref).max() < 1e-2
+
+
+def test_gpu_after_running_out_of_memory():
+    # a failed buffer growth used to leave a stale capacity (a null buffer
+    # passed to kernels) and a stale CUDA error (the next call failed)
+    from eca_harmony.gpu import warmup
+    PCs, batch, _ = make_data(n_per=300)
+    ref = harmonize_gpu(PCs, batch)
+    with pytest.raises(RuntimeError):
+        warmup(num_cells=60_000_000, num_PCs=1000)   # ~120 GB
+    for _ in range(3):
+        assert rel(harmonize_gpu(PCs, batch), ref) < 1e-3
+
+
+def test_pca_refuses_malformed_csr_and_infinity():
+    from eca_harmony.gpu import pca_gpu
+    X = make_counts(n=500, g=50)
+    bad = X.copy(); bad.indptr = bad.indptr.copy()
+    bad.indptr[10], bad.indptr[11] = bad.indptr[11], bad.indptr[10] - 1
+    with pytest.raises(ValueError):
+        pca_gpu(bad, 5)
+    inf = X.copy(); inf.data = inf.data.copy(); inf.data[0] = np.inf
+    with pytest.raises(ValueError):
+        pca_gpu(inf, 5)
