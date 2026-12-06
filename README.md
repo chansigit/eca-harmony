@@ -132,7 +132,7 @@ since Haswell, AMD since Zen) and stop with an illegal instruction on an
 older one; build from source there.
 
 ```bash
-pip install https://github.com/chansigit/eca-harmony/releases/download/v0.2.3/eca_harmony-0.2.3-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
+pip install https://github.com/chansigit/eca-harmony/releases/download/v0.2.4/eca_harmony-0.2.4-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
 pip install nvidia-cublas-cu12 nvidia-cusolver-cu12   # for the GPU part, unless CUDA 12 is installed
 ```
 
