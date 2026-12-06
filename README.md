@@ -126,7 +126,10 @@ within 0.007 of the CPU version's.
 
 Each release has wheels for Linux x86-64 (CPython 3.10 to 3.14, glibc 2.28
 or later) with the CPU and the GPU part; pick the file for your Python on the
-[releases page](https://github.com/chansigit/eca-harmony/releases/latest):
+[releases page](https://github.com/chansigit/eca-harmony/releases/latest).
+They need a CPU with AVX2 (they are built for x86-64-v3: Intel Core and Xeon
+since Haswell, AMD since Zen) and stop with an illegal instruction on an
+older one; build from source there.
 
 ```bash
 pip install https://github.com/chansigit/eca-harmony/releases/download/v0.2.3/eca_harmony-0.2.3-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
@@ -213,7 +216,7 @@ Both functions take the same parameters with the same defaults.
 | `tau` | 0 | if positive, discounts `theta` for small batches |
 | `num_clusters` | `min(100, cells / 30)` | number of clusters |
 | `max_iterations` | 10 | maximum number of Harmony iterations |
-| `tolerance` | 0.01 | converged when the objective changes by less than this, relatively |
+| `tolerance` | 0.01 | converged when the objective decreases by less than this, relatively |
 | `max_clustering_iterations` | 2 | clustering passes per Harmony iteration (at least 2) |
 | `block_proportion` | 0.1 | fraction of the cells updated at a time |
 | `precision` | `'auto'` | `'half'`, `'float32'` or `'auto'`; see below |
@@ -262,8 +265,10 @@ result differs from float32's by 0.3-3.9%, against 2.8-6.7% between two seeds
   cell, which costs more than any of the products) uses kernels written for
   it (`gemm_kernels.h`) instead of the BLAS and a compiled loop. With AVX-512
   that is 17-50% faster end to end, with AVX2 only 13-20%. The choice is
-  made at run time, so the same build runs everywhere; other machines use the
-  BLAS that SciPy ships. `ECA_HARMONY_KERNELS=blas` (or `avx2`) overrides it.
+  made at run time: one build takes the AVX-512 kernels where the CPU has them
+  and the AVX2 ones elsewhere; other machines, and CPUs without AVX2 (with a
+  build from source), use the BLAS that SciPy ships. `ECA_HARMONY_KERNELS=blas`
+  (or `avx2`) overrides it.
 - **Initial centroids from e-means.** The clustering starts from
   [e-means](https://arxiv.org/abs/2611.09501) (mini-batch k-means with
   moving-average centroids) on a sample of 500 cells per cluster. Two passes
