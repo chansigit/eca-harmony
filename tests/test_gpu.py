@@ -431,6 +431,112 @@ def test_gpu_on_a_nonblocking_cupy_stream():
         assert np.abs(cp.asnumpy(Q) - ref).max() < 1e-2
 
 
+def _spin(cp):
+    # a kernel that keeps its stream busy for about n clock cycles
+    return cp.RawKernel('extern "C" __global__ void spin(long long n) '
+                        '{ long long t = clock64(); while (clock64() - t < n) {} }', 'spin')
+
+
+def _two_groups(N=100_000, d=20):
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(N, d)).astype(np.float32)
+    X[: N // 2] += 1
+    return X, np.arange(N) % 3
+
+
+def test_gpu_cupy_arrays_on_the_second_gpu():
+    # PCs on GPU 1, written there by a slow non-blocking stream, while GPU 0
+    # is the current device: the call has to wait for that stream (not for
+    # GPU 0's), the stream for the result, and GPU 0 stays the current device
+    cp = pytest.importorskip('cupy')
+    if cp.cuda.runtime.getDeviceCount() < 2:
+        pytest.skip('needs two GPUs')
+    from eca_harmony.gpu import pca_gpu
+    X, b = _two_groups()
+    ref = harmonize_gpu(X, b, precision='float32')
+    with cp.cuda.Device(1):
+        spin = _spin(cp)
+        s = cp.cuda.Stream(non_blocking=True)
+        src = cp.asarray(X)
+        W = cp.zeros_like(src)
+        cp.cuda.Device(1).synchronize()
+        s.use()
+        try:
+            spin((1,), (1,), (np.int64(10**9),))   # on s; the input is there only after it
+            W[...] = src
+            with cp.cuda.Device(0):
+                Q = harmonize_gpu(W, b, precision='float32')
+                assert cp.cuda.runtime.getDevice() == 0
+                P = pca_gpu(make_counts(n=1500), 8, output='cupy', device=1)
+                assert cp.cuda.runtime.getDevice() == 0
+            out = Q * 1.0                            # on s
+            s.synchronize()
+            assert Q.device.id == 1 and P.device.id == 1
+            assert rel(cp.asnumpy(out), ref) < 1e-3
+            assert rel(cp.asnumpy(P), pca_gpu(make_counts(n=1500), 8)) < 1e-5
+        finally:
+            cp.cuda.Stream.null.use()
+
+
+def test_gpu_torch_tensors_on_the_second_gpu():
+    # as above, with PyTorch's streams
+    torch = pytest.importorskip('torch')
+    if not torch.cuda.is_available() or torch.cuda.device_count() < 2:
+        pytest.skip('needs two GPUs')
+    X, b = _two_groups()
+    ref = harmonize_gpu(X, b, precision='float32')
+    src = torch.from_numpy(X).to('cuda:1')
+    W = torch.zeros_like(src)
+    torch.cuda.synchronize(1)
+    s = torch.cuda.Stream(device=1)
+    with torch.cuda.stream(s):                       # (GPU 1 is current in here)
+        torch.cuda._sleep(10**9)
+        W.copy_(src)
+        with torch.cuda.device(0):
+            Q = harmonize_gpu(W, b, precision='float32')
+            assert torch.cuda.current_device() == 0
+        out = Q * 1.0
+    s.synchronize()
+    assert Q.device.index == 1 and rel(out.cpu().numpy(), ref) < 1e-3
+
+
+def test_gpu_leaves_an_unused_gpu_alone():
+    # a call on GPU 1 from a thread whose current device is GPU 0 that it never
+    # used: switching back to GPU 0 would make a CUDA context (and take memory)
+    # there
+    code = (
+        "import ctypes, numpy as np\n"
+        "cu = ctypes.CDLL('libcuda.so.1'); cu.cuInit(0)\n"
+        "n = ctypes.c_int(); cu.cuDeviceGetCount(ctypes.byref(n))\n"
+        "if n.value < 2: print('skip'); raise SystemExit\n"
+        "from eca_harmony.gpu import eharmonize_gpu\n"
+        "X = np.random.default_rng(0).normal(size=(2000, 10)).astype(np.float32)\n"
+        "eharmonize_gpu(X, np.arange(2000) % 2, device=1)\n"
+        "act = []\n"
+        "for i in range(2):\n"
+        "    d, f, a = ctypes.c_int(), ctypes.c_uint(), ctypes.c_int()\n"
+        "    cu.cuDeviceGet(ctypes.byref(d), i)\n"
+        "    cu.cuDevicePrimaryCtxGetState(d, ctypes.byref(f), ctypes.byref(a))\n"
+        "    act.append(a.value)\n"
+        "print(act)\n")
+    r = _run_python(code, timeout=600)
+    assert r.returncode == 0, r.stderr
+    if r.stdout.strip() == 'skip':
+        pytest.skip('needs two GPUs')
+    assert r.stdout.strip().splitlines()[-1] == '[0, 1]'
+
+
+def test_gpu_host_transfers_through_few_staging_slots():
+    # host input and output go through two 4 MiB pinned slots per staging
+    # thread: with one thread each slot is reused several times
+    X, b = _two_groups(200_000, 50)                  # 40 MB: 10 chunks
+    ref = harmonize_gpu(X, b, precision='float32', num_threads=8)
+    for t in (1, 3):
+        assert rel(harmonize_gpu(X, b, precision='float32', num_threads=t), ref) < 1e-3
+    h = [harmonize_gpu(X, b, precision='float32', half_transfer=True, num_threads=t) for t in (1, 8)]
+    assert rel(h[0], h[1]) < 1e-3
+
+
 def test_gpu_after_running_out_of_memory():
     # a failed buffer growth used to leave a stale capacity (a null buffer
     # passed to kernels) and a stale CUDA error (the next call failed)

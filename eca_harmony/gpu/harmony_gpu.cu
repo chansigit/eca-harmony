@@ -42,6 +42,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <dlfcn.h>
 #include <mutex>
 #include <thread>
 #ifdef __F16C__
@@ -947,6 +948,7 @@ struct Gpu {
     cusolverDnHandle_t sol = nullptr;
     cudaStream_t s_up = nullptr, s_cmp = nullptr;  // PCA: uploads / compute run concurrently
     std::vector<cudaEvent_t> ev;
+    std::vector<cudaEvent_t> sev;   // hg_run's staging slots: their last upload
     size_t capNd = 0, capRaw = 0, capN = 0, capRb = 0, capPc = 0, capTt = 0, capTiles = 0, capBT = 0,
            capCT = 0, capXs = 0, capRs = 0;  // capNd, capRb, capXs, capRs in bytes
     int h16 = 0;        // Z and R stored as __half
@@ -1033,6 +1035,8 @@ int use_device(int dev) {
         if (G.s_up) { cudaStreamDestroy(G.s_up); cudaStreamDestroy(G.s_cmp); G.s_up = G.s_cmp = nullptr; }
         for (auto e : G.ev) cudaEventDestroy(e);
         G.ev.clear();
+        for (auto e : G.sev) cudaEventDestroy(e);
+        G.sev.clear();
         G.init = false;
     }
     CK(cudaSetDevice(dev));
@@ -1043,6 +1047,41 @@ int use_device(int dev) {
     }
     return 0;
 }
+
+// Whether `dev`'s primary context is active, from the driver library the runtime
+// has loaded (not linked: the library loads without a driver).
+bool primary_active(int dev) {
+    void* lib = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_NOLOAD);
+    if (!lib) return false;
+    auto get = (int (*)(int*, int))dlsym(lib, "cuDeviceGet");
+    auto state = (int (*)(int, unsigned*, int*))dlsym(lib, "cuDevicePrimaryCtxGetState");
+    int cu = 0, active = 0; unsigned flags = 0;
+    const bool ok = get && state && !get(&cu, dev) && !state(cu, &flags, &active) && active;
+    dlclose(lib);
+    return ok;
+}
+
+// Every entry point puts the calling thread's current device back on return:
+// CuPy and PyTorch take it for the device of their next operations. Not if
+// that device's primary context is inactive, though: since CUDA 12
+// cudaSetDevice makes one, which takes memory on a GPU the caller never used.
+struct DeviceGuard {
+    int prev = -1;
+    DeviceGuard() { if (cudaGetDevice(&prev) != cudaSuccess) { cudaGetLastError(); prev = -1; } }
+    ~DeviceGuard() {
+        int cur = -1;
+        if (prev < 0 || cudaGetDevice(&cur) != cudaSuccess || cur == prev || !primary_active(prev)) return;
+        if (cudaSetDevice(prev) != cudaSuccess) cudaGetLastError();
+    }
+};
+
+// hg_run's host input and output go through pinned memory in slots of
+// STAGE_BYTES, two for each of at most STAGE_THREADS staging threads: a thread
+// fills one slot while the transfer from its other one runs. (Staging the whole
+// array took N * d * 4 bytes of pinned memory: 1.9 GB for 10 million cells and
+// 50 PCs.)
+const size_t STAGE_BYTES = (size_t)4 << 20;
+const int STAGE_THREADS = 8;
 
 // Rows per chunk of tiles in the per-batch products, unless the caller asks
 // for another number; and the most the sums of a chunk may take.
@@ -1091,7 +1130,7 @@ int ensure(long long N, long long Np, long long rb, int d, int K, int B, int nbl
         CK(dalloc(G.counts, (size_t)nblk * B));
     }
     G.d = d; G.K = K; G.B = B; G.nblk = nblk;
-    return ensure_pinned(host_io ? (size_t)N * d * sizeof(float) : 0);
+    return ensure_pinned(host_io ? 2 * STAGE_THREADS * STAGE_BYTES : 0);
 }
 
 // The tile tables (ntiles tiles in all, at most BT in a block) and the scratch
@@ -1458,12 +1497,13 @@ int pca_ensure(long long nnz, long long N, int Gn, int d, int nc, int host_out) 
 }  // namespace
 
 extern "C" const char* hg_last_error() { return g_err; }
-extern "C" void hg_free() { if (G.init) { cudaSetDevice(G.dev); free_all(); } }
+extern "C" void hg_free() { DeviceGuard dg; if (G.init) { cudaSetDevice(G.dev); free_all(); } }
 
 // Creates the CUDA context and library handles on `device` (the slow one-off
 // part of the first call) and, if N > 0, allocates the buffers hg_run() needs
 // for N cells x d PCs with host input/output.
 extern "C" int hg_warmup(int device, long long N, int d, int K, int B, int nblk, int pca, int h16) {
+    DeviceGuard dg;
     CK(use_device(device));
     if (pca && !G.sol) CK(cusolverDnCreate(&G.sol));
     if (N > 0) {
@@ -1477,6 +1517,7 @@ extern "C" int hg_warmup(int device, long long N, int d, int K, int B, int nblk,
 
 // 1 / 0: whether `device` can store Z and R in half precision; negative on error.
 extern "C" int hg_half_supported(int device) {
+    DeviceGuard dg;
     if (use_device(device)) return -1;
     return half_ok();
 }
@@ -1493,6 +1534,7 @@ extern "C" int hg_pca(const float* data, const int32_t* indices, const int64_t* 
                       int Gn, int d, float max_value, long long chunk_rows, int nthreads, int device,
                       int out_dev, int profile, float* out, float* components, float* variance,
                       double* total_var, double* timings, double* mean, double* std_out) {
+    DeviceGuard dg;
     const int N = (int)N_;
     const long long nnz = indptr[N];
     double t0 = now();
@@ -1686,6 +1728,7 @@ extern "C" int hg_run(const float* pcs, const int32_t* batch, long long N_, int 
                       unsigned long long seed, int nthreads, int half, int profile, float* out,
                       double* timings, int* info, int device, int in_dev, int out_dev, float tau, long long chunk, int h16,
                       float km_epochs) {
+    DeviceGuard dg;
     const int N = (int)N_;
     const int bs = std::max(1, std::min(N, (int)std::ceil((double)N * block)));
     const int nblk = (N + bs - 1) / bs;
@@ -1708,12 +1751,16 @@ extern "C" int hg_run(const float* pcs, const int32_t* batch, long long N_, int 
 
     // ---- upload PCs (staged through pinned memory by worker threads) while
     //      one thread builds the cell order
-    float* stage = (float*)G.pinned;
-    uint16_t* stage16 = (uint16_t*)stage;
+    while ((int)G.sev.size() < 2 * STAGE_THREADS) {
+        cudaEvent_t e; CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming)); G.sev.push_back(e);
+    }
     std::vector<float> Nb;
-    const size_t rowbytes = (size_t)d * sizeof(float), esz = half ? 2 : 4;
-    const int nch = (int)std::max<size_t>(1, std::min<size_t>(256, (size_t)N * rowbytes / (2u << 20)));
-    int perr = 0, cerr = 0;
+    const size_t esz = half ? 2 : 4, total = (size_t)N * d, cel = STAGE_BYTES / 4;   // elements in all, per chunk
+    const long long nch = (long long)((total + cel - 1) / cel);
+    const int nst = std::max(1, std::min(nthreads, STAGE_THREADS));   // staging threads
+    std::atomic<long long> next(0);
+    std::atomic<int> cerr(0);
+    int perr = 0;
     // the order without its padding: cells in oen, their batches in klab (scratch for now)
     int* ord_u = (int*)G.oen; int* lab_u = G.klab;
     #pragma omp parallel num_threads(nthreads)
@@ -1721,18 +1768,23 @@ extern "C" int hg_run(const float* pcs, const int32_t* batch, long long N_, int 
         cudaSetDevice(device);
         #pragma omp single nowait
         { perr = build_orders(batch, N, B, bs, nblk, seed, Nb, ord_u, lab_u, G.lab, (int*)G.okm); }
-        #pragma omp for schedule(dynamic, 1) nowait
-        for (int c = 0; c < (in_dev ? 0 : nch); c++) {
-            size_t e0 = (size_t)N * c / nch * d, e1 = (size_t)N * (c + 1) / nch * d;
-            if (half) f32_to_f16(pcs + e0, stage16 + e0, e1 - e0);
-            else memcpy(stage + e0, pcs + e0, (e1 - e0) * 4);
-            if (cudaMemcpyAsync((char*)G.raw + e0 * esz, (char*)stage + e0 * esz, (e1 - e0) * esz,
-                                cudaMemcpyHostToDevice, 0) != cudaSuccess) cerr = 1;
+        const int tid = omp_get_thread_num();
+        bool used[2] = {false, false};
+        for (long long c, k = 0; !in_dev && tid < nst && !cerr && (c = next.fetch_add(1)) < nch; k ^= 1) {
+            const int s = 2 * tid + (int)k;
+            char* slot = (char*)G.pinned + (size_t)s * STAGE_BYTES;
+            if (used[k] && cudaEventSynchronize(G.sev[s]) != cudaSuccess) { cerr = 1; break; }   // its last upload
+            const size_t e0 = (size_t)c * cel, e1 = std::min(total, e0 + cel);
+            if (half) f32_to_f16(pcs + e0, (uint16_t*)slot, e1 - e0);
+            else memcpy(slot, pcs + e0, (e1 - e0) * 4);
+            if (cudaMemcpyAsync((char*)G.raw + e0 * esz, slot, (e1 - e0) * esz, cudaMemcpyHostToDevice, 0) != cudaSuccess ||
+                cudaEventRecord(G.sev[s], 0) != cudaSuccess) { cerr = 1; break; }
+            used[k] = true;
         }
     }
     if (perr < 0) return __LINE__;
     if (perr) return -perr;
-    CK(cerr);
+    CK(cerr.load());
     std::vector<float> Prb(B);
     for (int b = 0; b < B; b++) Prb[b] = Nb[b] / (float)N;
     CK(cudaMemcpy(G.Prb, Prb.data(), B * sizeof(float), cudaMemcpyHostToDevice));
@@ -2036,22 +2088,22 @@ extern "C" int hg_run(const float* pcs, const int32_t* batch, long long N_, int 
     tick(2);
     if (out_dev) { if (profile) timings[3] = 0; return 0; }
 
-    // ---- download: GPU -> pinned staging chunk by chunk, worker threads move
-    //      finished chunks into the caller's array meanwhile
-    cerr = 0;
-    #pragma omp parallel num_threads(nthreads)
-    #pragma omp single
-    for (int ch = 0; ch < nch; ch++) {
-        size_t e0 = (size_t)N * ch / nch * d, e1 = (size_t)N * (ch + 1) / nch * d;
-        if (cudaMemcpy((char*)stage + e0 * esz, dl + e0 * esz, (e1 - e0) * esz,
-                       cudaMemcpyDeviceToHost) != cudaSuccess) cerr = 1;
-        #pragma omp task firstprivate(e0, e1)
-        {
-            if (half) sub_f16(pcs + e0, stage16 + e0, out + e0, e1 - e0);
-            else memcpy(out + e0, stage + e0, (e1 - e0) * 4);
+    // ---- download: each staging thread copies a chunk into its slot of pinned
+    //      memory and from there into the caller's array, while the others'
+    //      transfers run
+    cerr = 0; next = 0;
+    #pragma omp parallel num_threads(nst)
+    {
+        cudaSetDevice(device);
+        char* slot = (char*)G.pinned + (size_t)2 * omp_get_thread_num() * STAGE_BYTES;
+        for (long long c; !cerr && (c = next.fetch_add(1)) < nch;) {
+            const size_t e0 = (size_t)c * cel, e1 = std::min(total, e0 + cel);
+            if (cudaMemcpy(slot, dl + e0 * esz, (e1 - e0) * esz, cudaMemcpyDeviceToHost) != cudaSuccess) { cerr = 1; break; }
+            if (half) sub_f16(pcs + e0, (const uint16_t*)slot, out + e0, e1 - e0);
+            else memcpy(out + e0, slot, (e1 - e0) * 4);
         }
     }
-    CK(cerr);
+    CK(cerr.load());
     if (profile) { double t = now(); timings[3] = t - t0; }
     return 0;
 }

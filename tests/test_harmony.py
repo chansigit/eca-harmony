@@ -201,6 +201,9 @@ def test_factorize_matches_unique():
     for labels in (rng.integers(-5, 40, 1000), rng.integers(0, 10**12, 1000),
                    rng.integers(0, 3, 1000).astype(np.uint8),
                    rng.integers(0, 2, 1000).astype(bool),
+                   rng.integers(3, 9, 1000).astype(np.int32),             # not from 0
+                   rng.integers(0, 50, 1000).astype(np.uint32) * 2,       # gaps
+                   rng.integers(0, 4, 1000).astype(np.uint64),
                    words[rng.integers(0, 6, 1000)],                   # <U7
                    words[rng.integers(0, 6, 1000)].astype('S'),       # bytes
                    words[rng.integers(0, 6, 1000)].astype(object),    # Python strings
@@ -220,6 +223,14 @@ def test_factorize_matches_unique():
             _factorize(bad)
     with pytest.raises(ValueError):
         _factorize(np.zeros((3, 2), int))
+
+
+def test_factorize_uses_int32_codes_as_they_are():
+    # labels that already are the codes 0..B-1 (int32, contiguous) are not copied
+    from eca_harmony.api import _factorize
+    labels = np.random.default_rng(0).integers(0, 7, 10_000).astype(np.int32)
+    codes, n = _factorize(labels)
+    assert n == 7 and np.shares_memory(codes, labels)
 
 
 def test_factorize_categorical():

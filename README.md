@@ -200,9 +200,11 @@ eharmonize_gpu(X, batch_labels, out=X)      # corrected in place on the GPU: lea
 An input that is already on the GPU never passes through host memory. With a
 GPU output the call returns before the computation has finished (as CuPy and
 PyTorch operations do); synchronize before timing it yourself. The work is
-queued on CUDA's default stream; called from another CuPy or PyTorch stream,
-it first waits for what is queued there, and that stream then waits for the
-result, without blocking the host.
+queued on the default stream of the GPU the arrays are on; called from another
+CuPy or PyTorch stream on that GPU, it first waits for what is queued there,
+and that stream then waits for the result, without blocking the host. The
+arrays need not be on the current device, and the current device is the same
+after the call.
 
 ### Main parameters
 

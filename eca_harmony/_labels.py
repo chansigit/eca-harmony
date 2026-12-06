@@ -87,6 +87,10 @@ def factorize(labels) -> tuple[np.ndarray, int]:
         labels, kind = labels.view(np.uint8), 'u'
     if n and kind in 'iu':
         lo, hi = int(labels.min()), int(labels.max())
+        if lo >= 0 and hi < 4 * n + 1024 and np.can_cast(labels.dtype, np.intp):
+            # counted as they are, without offsets: labels that already are
+            # the codes 0..B-1 (int32, contiguous) are used without a copy
+            return _dense(labels, hi + 1)
         if hi - lo < 4 * n + 1024:
             # the offsets in 64 bits: in the labels' own type they can wrap
             # (int8 [-128, 127]: 127 - -128 = -1)

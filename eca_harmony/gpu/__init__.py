@@ -232,48 +232,54 @@ def _check_overlap(src, dst, nbytes):
                          'otherwise')
 
 
-def _caller_streams(*arrays):
+def _caller_streams(device, *arrays):
     """
-    The current CuPy / PyTorch streams of the frameworks whose GPU arrays are
-    among `arrays`, where they are not CUDA's legacy default stream. The
-    library queues its work on that stream, which orders itself with the
-    other blocking streams but not with non-blocking ones (PyTorch's own
-    streams are non-blocking).
+    The current CuPy / PyTorch streams on `device` (the GPU of the call's
+    arrays, which need not be the current device) of the frameworks whose GPU
+    arrays are among `arrays`, where they are not CUDA's legacy default
+    stream. The library queues its work on that device's legacy default
+    stream, which orders itself with the other blocking streams but not with
+    non-blocking ones (PyTorch's own streams are non-blocking).
     """
     found = []
     kinds = {a.kind for a in arrays if a.on_device}
     if 'cupy' in kinds:
         import cupy as cp
-        s = cp.cuda.get_current_stream()
+        with cp.cuda.Device(device):
+            s = cp.cuda.get_current_stream()
         if s.ptr != 0:
             found.append(('cupy', s))
     if 'torch' in kinds:
         import torch
-        s = torch.cuda.current_stream()
+        s = torch.cuda.current_stream(device)
         if s.cuda_stream != 0:
             found.append(('torch', s))
     return found
 
 
-def _order_streams(streams, before):
+def _order_streams(streams, before, device):
     """
-    Before the call (`before`), the default stream waits for what is queued on
-    the caller's streams (such as the work that made the input); after it,
-    the caller's streams wait for the result. With events: the host does not
-    wait.
+    Before the call (`before`), `device`'s default stream waits for what is
+    queued on the caller's streams (such as the work that made the input);
+    after it, the caller's streams wait for the result. With events: the host
+    does not wait.
     """
     for kind, s in streams:
         if kind == 'cupy':
             import cupy as cp
-            null = cp.cuda.Stream.null
-            ev = cp.cuda.Event(disable_timing=True)
+            with cp.cuda.Device(device):   # (CuPy's events and null stream are the current device's)
+                null = cp.cuda.Stream.null
+                ev = cp.cuda.Event(disable_timing=True)
+                first, then = (s, null) if before else (null, s)
+                ev.record(first)
+                then.wait_event(ev)
         else:
             import torch
             null = torch.cuda.default_stream(s.device)
             ev = torch.cuda.Event()
-        first, then = (s, null) if before else (null, s)
-        ev.record(first)
-        then.wait_event(ev)
+            first, then = (s, null) if before else (null, s)
+            ev.record(first)
+            then.wait_event(ev)
 
 
 def _batch_codes(batch_labels, num_cells):
@@ -387,9 +393,12 @@ def eharmonize_gpu(PCs, batch_labels, *, num_clusters=None, max_iterations=10,
                      wall time in seconds (adds GPU syncs; slightly slower).
 
     With a GPU output the call returns without waiting for the result (like
-    CuPy / PyTorch operations do): it is queued on CUDA's default stream, and
-    the caller's current CuPy / PyTorch stream, if another, is made to wait
-    for it (as the default stream first waits for that stream).
+    CuPy / PyTorch operations do): it is queued on the legacy default stream
+    of the arrays' GPU, and the caller's current CuPy / PyTorch stream on that
+    GPU, if another, is made to wait for it (as the default stream first
+    waits for that stream). The calling thread's current CUDA device is left
+    as it was, unless no CUDA context had been made on it yet (switching back
+    would make one).
 
     PCs of magnitude 16384 or more are corrected in float32: 'auto' then
     switches to it, and 'half' raises ValueError (half_transfer is then
@@ -452,33 +461,37 @@ def eharmonize_gpu(PCs, batch_labels, *, num_clusters=None, max_iterations=10,
     use_half = _use_half(precision, device)
     timings = np.zeros(4, dtype=np.float64)
     info = np.zeros(4, dtype=np.int32)
-    streams = _caller_streams(src, dst)
-    _order_streams(streams, before=True)
+    streams = _caller_streams(device, src, dst)
+    _order_streams(streams, True, device)
     transfer16 = bool(half_transfer)
-    while True:
-        with _lock:
-            rc = _load().hg_run(
-                src.ptr, codes.ctypes.data, N, d, B, K, max_iterations,
-                max_clustering_iterations, block_proportion, tolerance, theta,
-                alpha, sigma, num_kmeans_iterations, kmeans_tolerance,
-                min(kmeans_sample, N), seed & (2**64 - 1), num_threads,
-                int(transfer16), int(bool(return_info)), dst.ptr,
-                timings.ctypes.data, info.ctypes.data, int(device),
-                int(src.on_device), int(dst.on_device), tau, min(chunk, N),
-                int(use_half), kmeans_epochs)
-        if rc == -6:
-            # a value too large for half precision (see HALF_LIMIT)
-            if precision == 'half':
-                raise ValueError(
-                    "PCs has values of magnitude 16384 or more, too large for "
-                    "precision='half'; use 'float32' or 'auto'")
-            use_half = transfer16 = False
-            continue
-        if rc == -3 and transfer16:
-            # maybe only the float16 transfer overflowed: ask the exact data
-            transfer16 = False
-            continue
-        break
+    try:
+        while True:
+            with _lock:
+                rc = _load().hg_run(
+                    src.ptr, codes.ctypes.data, N, d, B, K, max_iterations,
+                    max_clustering_iterations, block_proportion, tolerance, theta,
+                    alpha, sigma, num_kmeans_iterations, kmeans_tolerance,
+                    min(kmeans_sample, N), seed & (2**64 - 1), num_threads,
+                    int(transfer16), int(bool(return_info)), dst.ptr,
+                    timings.ctypes.data, info.ctypes.data, int(device),
+                    int(src.on_device), int(dst.on_device), tau, min(chunk, N),
+                    int(use_half), kmeans_epochs)
+            if rc == -6:
+                # a value too large for half precision (see HALF_LIMIT)
+                if precision == 'half':
+                    raise ValueError(
+                        "PCs has values of magnitude 16384 or more, too large for "
+                        "precision='half'; use 'float32' or 'auto'")
+                use_half = transfer16 = False
+                continue
+            if rc == -3 and transfer16:
+                # maybe only the float16 transfer overflowed: ask the exact data
+                transfer16 = False
+                continue
+            break
+    finally:
+        # also after a failure: work already queued may still use the arrays
+        _order_streams(streams, False, device)
     if rc == -3:
         raise ValueError('PCs contains NaN/infinite values or an all-zero row')
     if rc == -5:
@@ -489,7 +502,6 @@ def eharmonize_gpu(PCs, batch_labels, *, num_clusters=None, max_iterations=10,
     if rc:
         raise RuntimeError(f'harmony_gpu failed (code {rc}; positive = line '
                            f'of the failing CUDA call in harmony_gpu.cu){_last_error()}')
-    _order_streams(streams, before=False)
     if return_info:
         return dst.obj, dict(
             iterations=int(info[0]), kmeans_iterations=int(info[1]),
@@ -554,35 +566,39 @@ def pca_gpu(X, num_PCs=50, *, max_value=None, chunk_size=None,
     total = ctypes.c_double(0)
     timings = np.zeros(4, dtype=np.float64)
     mean, std = np.empty(Gn, np.float64), np.empty(Gn, np.float64)
-    streams = _caller_streams(dst)
-    _order_streams(streams, before=True)   # (dst may be memory the caller's stream still writes)
-    for attempt in range(2):
-        if X.indices.dtype != np.int32 and X.indices.size and \
-                (X.indices.min() < 0 or X.indices.max() >= Gn):
-            # (checked before the conversion to int32, which would wrap them)
-            raise ValueError('X has column indices outside [0, num_genes)')
-        data = np.ascontiguousarray(X.data, dtype=np.float32)
-        indices = np.ascontiguousarray(X.indices, dtype=np.int32)
-        indptr = np.ascontiguousarray(X.indptr, dtype=np.int64)
-        # the native code trusts the row pointers to delimit the data
-        if data.ndim != 1 or indices.ndim != 1 or indptr.ndim != 1 or \
-                len(indptr) != N + 1 or indptr[0] != 0 or \
-                indptr[-1] > min(len(data), len(indices)) or \
-                np.any(indptr[1:] < indptr[:-1]):
-            raise ValueError('X is not a valid CSR matrix: its row pointers '
-                             'do not delimit its data')
-        with _lock:
-            rc = _load().hg_pca(
-                data.ctypes.data, indices.ctypes.data, indptr.ctypes.data, N,
-                Gn, d, float(max_value or 0), int(chunk_size or 0),
-                int(num_threads), int(device), int(dst.on_device),
-                int(bool(return_info)), dst.ptr, comps.ctypes.data,
-                var.ctypes.data, ctypes.byref(total), timings.ctypes.data,
-                mean.ctypes.data, std.ctypes.data)
-        if rc != -2 or attempt:
-            break
-        X = X.copy()  # rows with unsorted or duplicate column indices
-        X.sum_duplicates()
+    streams = _caller_streams(device, dst)
+    _order_streams(streams, True, device)   # (dst may be memory the caller's stream still writes)
+    try:
+        for attempt in range(2):
+            if X.indices.dtype != np.int32 and X.indices.size and \
+                    (X.indices.min() < 0 or X.indices.max() >= Gn):
+                # (checked before the conversion to int32, which would wrap them)
+                raise ValueError('X has column indices outside [0, num_genes)')
+            data = np.ascontiguousarray(X.data, dtype=np.float32)
+            indices = np.ascontiguousarray(X.indices, dtype=np.int32)
+            indptr = np.ascontiguousarray(X.indptr, dtype=np.int64)
+            # the native code trusts the row pointers to delimit the data
+            if data.ndim != 1 or indices.ndim != 1 or indptr.ndim != 1 or \
+                    len(indptr) != N + 1 or indptr[0] != 0 or \
+                    indptr[-1] > min(len(data), len(indices)) or \
+                    np.any(indptr[1:] < indptr[:-1]):
+                raise ValueError('X is not a valid CSR matrix: its row pointers '
+                                 'do not delimit its data')
+            with _lock:
+                rc = _load().hg_pca(
+                    data.ctypes.data, indices.ctypes.data, indptr.ctypes.data, N,
+                    Gn, d, float(max_value or 0), int(chunk_size or 0),
+                    int(num_threads), int(device), int(dst.on_device),
+                    int(bool(return_info)), dst.ptr, comps.ctypes.data,
+                    var.ctypes.data, ctypes.byref(total), timings.ctypes.data,
+                    mean.ctypes.data, std.ctypes.data)
+            if rc != -2 or attempt:
+                break
+            X = X.copy()  # rows with unsorted or duplicate column indices
+            X.sum_duplicates()
+    finally:
+        # also after a failure: work already queued may still use dst
+        _order_streams(streams, False, device)
     if rc == -1:
         raise ValueError('X has column indices outside [0, num_genes)')
     if rc == -3:
@@ -590,7 +606,6 @@ def pca_gpu(X, num_PCs=50, *, max_value=None, chunk_size=None,
     if rc:
         raise RuntimeError(f'pca_gpu failed (code {rc}; positive = line of '
                            f'the failing CUDA call in harmony_gpu.cu){_last_error()}')
-    _order_streams(streams, before=False)
     if return_info:
         return dst.obj, dict(
             components=comps, explained_variance=var,
