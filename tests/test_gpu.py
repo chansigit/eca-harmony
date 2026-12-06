@@ -463,3 +463,47 @@ def test_pca_refuses_malformed_csr_and_infinity():
     inf = X.copy(); inf.data = inf.data.copy(); inf.data[0] = np.inf
     with pytest.raises(ValueError):
         pca_gpu(inf, 5)
+
+
+def test_pca_info_has_the_scaling():
+    # return_info promised each gene's mean and std, but had neither
+    from eca_harmony.gpu import pca_gpu
+    X = make_counts(n=500, g=50)
+    _, info = pca_gpu(X, 5, return_info=True)
+    dense = X.toarray().astype(np.float64)
+    sd = dense.std(0, ddof=1)
+    sd[sd <= 1e-12] = 1   # (the constant gene is not scaled)
+    assert np.allclose(info['mean'], dense.mean(0), rtol=1e-6, atol=1e-9)
+    assert np.allclose(info['std'], sd, rtol=1e-5)
+
+
+def test_pca_refuses_tiny_max_value_and_wrapping_indices():
+    from eca_harmony.gpu import pca_gpu
+    X = make_counts(n=500, g=50)
+    with pytest.raises(ValueError):   # 0 as float32: no clipping at all
+        pca_gpu(X, 5, max_value=1e-50)
+    bad = X.copy(); bad.indices = X.indices.astype(np.int64); bad.indices[0] = 2**32
+    with pytest.raises(ValueError):   # as int32 it wrapped to column 0
+        pca_gpu(bad, 5)
+    bad = X.copy(); bad.data = np.empty((len(X.data), 0), np.float32)
+    with pytest.raises(ValueError):   # 2-D: its len() passed, but it has no elements to read
+        pca_gpu(bad, 5)
+
+
+def test_torch_cpu_tensors_stay_on_the_cpu_and_others_are_refused():
+    torch = pytest.importorskip('torch')
+    if not torch.cuda.is_available():
+        pytest.skip('PyTorch without CUDA')
+    PCs, batch, _ = make_data(n_per=300)
+    ref = harmonize_gpu(PCs, batch)
+    with torch.device('cuda'):   # torch's default device: the CPU result was allocated there
+        Z = harmonize_gpu(torch.from_numpy(PCs), batch)
+    assert Z.device.type == 'cpu' and rel(Z.numpy(), ref) < 1e-3
+    with pytest.raises(ValueError):
+        harmonize_gpu(torch.empty(PCs.shape, device='meta'), batch)
+
+
+def test_warmup_refuses_sizes_the_native_code_cannot_take():
+    from eca_harmony.gpu import warmup
+    with pytest.raises(ValueError):   # ctypes truncated the block count to 0: a division by zero
+        warmup(num_cells=2**32, num_PCs=1, num_clusters=1, block_proportion=2**-32)

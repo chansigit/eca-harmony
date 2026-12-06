@@ -367,7 +367,7 @@ def factorize_objects(labels):
             if v is None:
                 # (math.isnan: this module is built with -ffast-math, under
                 # which a C-level NaN test is compiled away)
-                if x is None or (isinstance(x, float) and _py_isnan(x)):
+                if x is None or (isinstance(x, (float, np.floating)) and _py_isnan(x)):
                     raise ValueError('batch_labels contains missing values')
                 code = len(uniques)
                 seen[x] = code
@@ -522,7 +522,7 @@ def kmeans(const float[:, ::1] X, float[:, ::1] Y, const int max_iter, const flo
     cdef int kl = kernel_level()
     cdef int Kp = gk_pad(kl, K) if kl else K
     cdef int CH = 256, nch = <int> ((<long long> M + CH - 1) / CH)
-    cdef int i, j, k, t, ch, s, n, a, it = 0, q
+    cdef int i, j, k, t, u, nt, ch, s, n, a, it = 0, q
     cdef float m, v, one = 1
     cdef double tot, old = -1
     cdef float* rb
@@ -560,9 +560,14 @@ def kmeans(const float[:, ::1] X, float[:, ::1] Y, const int max_iter, const flo
                 cn[k] = <float> 0.5 * v
             with parallel(num_threads=T):
                 t = threadid()
-                memset(&Csum[t, 0], 0, <size_t> K * d * sizeof(float))
-                memset(&cnt[t, 0], 0, <size_t> K * sizeof(float))
-                best[t, 0] = 0
+                nt = omp_get_num_threads()
+                for u in range(T):
+                    # its own sums, and (thread 0) those of the threads OpenMP did
+                    # not start this time (OMP_DYNAMIC): the sums below add all T
+                    if u == t or (t == 0 and u >= nt):
+                        memset(&Csum[u, 0], 0, <size_t> K * d * sizeof(float))
+                        memset(&cnt[u, 0], 0, <size_t> K * sizeof(float))
+                        best[u, 0] = 0
                 rb = &Rbuf[t, 0]
                 for ch in prange(nch, schedule='static'):
                     s = ch * CH
@@ -837,7 +842,7 @@ def run(PCs, const float[:, ::1] P, const unsigned short[:, ::1] Ph,
     cdef int asz = d * Kp
     cdef float c = <float> 2 / sigma, cinv = sigma / 2
     cdef int i, j, k, b, q, q2, t, s, e, n, m, s0, e0, nch, nq, ci, it = 0, npass, \
-        conv = 0, final = 0, nonfinite = 0, ch, chs, r0, r1, bb, cur, slot, last, tpass, ndone
+        conv = 0, final = 0, nonfinite = 0, ch, chs, r0, r1, bb, cur, slot, last, tpass, ndone, u, nt
     cdef float norm, inv, a, x, ks, es, kms, ens, tot, lam, f, o, ex, cs_k, mx
     cdef double obj = 0, prev = 0, tl = omp_get_wtime(), tn
     cdef float* r
@@ -967,16 +972,21 @@ def run(PCs, const float[:, ::1] P, const unsigned short[:, ::1] Ph,
                     tn = omp_get_wtime(); tm[1] += tn - tl; tl = tn
                     with parallel(num_threads=T):
                         t = threadid()
-                        memset(&Yacc[t, 0], 0, <size_t> asz * sizeof(float))
-                        if last:
-                            memset(&Ynew[t, 0], 0, <size_t> asz * sizeof(float))
-                        memset(&Oslot[t, 0], 0, <size_t> 2 * Kp * sizeof(float))
-                        if tpass:
-                            memset(&Tslot[t, 0], 0, <size_t> 2 * asz * sizeof(float))
-                        acc[t, 0] = 0
-                        acc[t, 1] = 0
-                        st[t, 0] = -1
-                        st[t, 1] = -1
+                        nt = omp_get_num_threads()
+                        for u in range(T):
+                            # its own sums, and (thread 0) those of the threads OpenMP did
+                            # not start this time (OMP_DYNAMIC): the folds below read all T
+                            if u == t or (t == 0 and u >= nt):
+                                memset(&Yacc[u, 0], 0, <size_t> asz * sizeof(float))
+                                if last:
+                                    memset(&Ynew[u, 0], 0, <size_t> asz * sizeof(float))
+                                memset(&Oslot[u, 0], 0, <size_t> 2 * Kp * sizeof(float))
+                                if tpass:
+                                    memset(&Tslot[u, 0], 0, <size_t> 2 * asz * sizeof(float))
+                                acc[u, 0] = 0
+                                acc[u, 1] = 0
+                                st[u, 0] = -1
+                                st[u, 1] = -1
                         rb = &Rbuf[t, 0]
                         zb = &Zbuf[t, 0]
                         z2 = &Z2buf[t, 0]

@@ -87,6 +87,14 @@ def _physical_cores() -> int:
         return os.cpu_count() or 1
 
 
+def _cpus() -> int:
+    """The CPUs this process may run on (its affinity mask, e.g. a Slurm job's), not the machine's."""
+    try:
+        return len(os.sched_getaffinity(0)) or 1
+    except (AttributeError, OSError):
+        return os.cpu_count() or 1
+
+
 def eharmonize(PCs: np.ndarray,
                batch_labels: np.ndarray | list,
                *,
@@ -158,7 +166,8 @@ def eharmonize(PCs: np.ndarray,
     By default a new array.
 
     num_threads: -1 or None = one thread per physical core below two million
-    cells, all logical CPUs above.
+    cells, one per logical CPU above (the CPUs this process may run on, e.g.
+    a Slurm job's, not all of the machine's).
 
     Returns the (num_cells, num_PCs) float32 corrected embedding (`out` if
     given) and, with `return_info`, a dict with the iteration counts.
@@ -225,7 +234,7 @@ def eharmonize(PCs: np.ndarray,
     if num_threads is None or num_threads == -1:
         # Two threads per core only pay off once the data is far bigger than
         # the cache (measured: 12% faster at 10M cells, 10-40% slower below 1M)
-        num_threads = os.cpu_count() or 1
+        num_threads = _cpus()
         if num_cells < 2_000_000:
             num_threads = min(num_threads, _physical_cores())
     else:
@@ -293,7 +302,7 @@ def eharmonize(PCs: np.ndarray,
             # e-means: moving-average centroids updated batch by batch
             _fast.emeans(sample, Y, kmeans_epochs, seed % 2**64,
                          min(num_threads, len(sample)))
-            kmeans_iterations = kmeans_epochs
+            kmeans_iterations = int(np.ceil(kmeans_epochs))   # passes begun (as on the GPU)
         else:
             kmeans_iterations = _fast.kmeans(
                 sample, Y, num_kmeans_iterations, min(kmeans_tolerance, 3e38),
@@ -452,7 +461,7 @@ def brisc_harmonize(PCs: np.ndarray,
 
     # Threads
     if num_threads is None or num_threads == -1:
-        num_threads = os.cpu_count() or 1
+        num_threads = _cpus()
     else:
         num_threads = _check_int(num_threads, 'num_threads', 1)
     if num_threads > 64 and brisc_blas() == 'openblas':

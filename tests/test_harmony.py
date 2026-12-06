@@ -593,3 +593,22 @@ def test_reference_under_an_openmp_thread_limit():
     run = subprocess.run([sys.executable, '-c', code], env=subprocess_env(OMP_THREAD_LIMIT='1'),
                          capture_output=True, text=True, timeout=300)
     assert run.returncode == 0 and run.stdout.strip() == 'True', run.stderr[-500:]
+
+
+def test_factorize_incomparable_labels_and_numpy_nan():
+    from eca_harmony.api import _factorize
+    # labels that do not compare (1 and 'A'): in order of first appearance, as
+    # for a Categorical of them (sorting them raised TypeError)
+    codes, n = _factorize(np.array([1, 'A', 1, 'A', 2.5], dtype=object))
+    assert n == 3 and codes.tolist() == [0, 1, 0, 1, 2]
+    # NumPy's float32 is no Python float, but its NaN is a missing value all the
+    # same (each one became a batch of its own)
+    with pytest.raises(ValueError, match='missing'):
+        _factorize(np.array(['a', np.float32('nan'), 'b', np.float32('nan')], dtype=object))
+
+
+def test_info_counts_a_partial_kmeans_pass():
+    from eca_harmony import eharmonize
+    PCs, batch, _ = make_data(n_per=300)
+    _, info = eharmonize(PCs, batch, kmeans_epochs=0.5, return_info=True)
+    assert info['kmeans_iterations'] == 1   # was int(0.5) = 0; the GPU reports passes begun

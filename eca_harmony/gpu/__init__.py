@@ -91,7 +91,8 @@ def _load():
         lib.hg_pca.argtypes = [
             c.c_void_p, c.c_void_p, c.c_void_p, c.c_longlong, c.c_int, c.c_int,
             c.c_float, c.c_longlong, c.c_int, c.c_int, c.c_int, c.c_int,
-            c.c_void_p, c.c_void_p, c.c_void_p, c.c_void_p, c.c_void_p]
+            c.c_void_p, c.c_void_p, c.c_void_p, c.c_void_p, c.c_void_p,
+            c.c_void_p, c.c_void_p]
         lib.hg_warmup.restype = c.c_int
         lib.hg_warmup.argtypes = [c.c_int, c.c_longlong, c.c_int, c.c_int,
                                   c.c_int, c.c_int, c.c_int, c.c_int]
@@ -146,11 +147,11 @@ def _wrap(x, name):
         arr = _Array(x, 'cupy', x.data.ptr, x.device.id)
     elif kind == 'torch':
         import torch
+        if x.device.type not in ('cpu', 'cuda'):
+            raise ValueError(f'{name} is a tensor on a {x.device.type!r} device; '
+                             f'only CPU and CUDA tensors are supported')
         x = x.detach().to(torch.float32).contiguous()
-        if x.is_cuda:
-            arr = _Array(x, 'torch', x.data_ptr(), x.device.index)
-        else:
-            arr = _Array(x, 'torch', x.data_ptr(), None)
+        arr = _Array(x, 'torch', x.data_ptr(), x.device.index if x.is_cuda else None)
     else:
         x = np.ascontiguousarray(x, dtype=np.float32)
         arr = _Array(x, 'numpy', x.ctypes.data, None)
@@ -191,7 +192,7 @@ def _new(kind, shape, device):
         return _Array(x, 'torch', x.data_ptr(), device)
     if kind == 'torch-cpu':
         import torch
-        x = torch.empty(shape, dtype=torch.float32)
+        x = torch.empty(shape, dtype=torch.float32, device='cpu')   # (not torch's default device)
         return _Array(x, 'torch', x.data_ptr(), None)
     if kind != 'numpy':
         raise ValueError("output must be 'numpy', 'cupy' or 'torch'")
@@ -209,7 +210,7 @@ def _wrap_out(out, shape):
     elif kind == 'torch':
         import torch
         ok = ok and out.dtype == torch.float32 and out.is_contiguous() and \
-            not out.requires_grad
+            not out.requires_grad and out.device.type in ('cpu', 'cuda')
         arr = _Array(out, kind, out.data_ptr(),
                      out.device.index if out.is_cuda else None) if ok else None
     else:
@@ -544,20 +545,28 @@ def pca_gpu(X, num_PCs=50, *, max_value=None, chunk_size=None,
         raise ValueError('num_PCs must be in [1, min(num_genes, num_cells - 1)]')
     if N >= 2**31 - 1:
         raise ValueError('too many cells for this implementation')
-    if max_value is not None and not max_value > 0:
-        raise ValueError('max_value must be positive')
+    if max_value is not None:   # (1e-50 would be 0 as float32: no clipping at all)
+        max_value = check_float(max_value, 'max_value', lower=0, lower_open=True,
+                                allow_inf=True)
     dst = _new(output, (N, d), device)
     comps = np.empty((d, Gn), np.float32)
     var = np.empty(d, np.float32)
     total = ctypes.c_double(0)
     timings = np.zeros(4, dtype=np.float64)
+    mean, std = np.empty(Gn, np.float64), np.empty(Gn, np.float64)
     streams = _caller_streams(dst)
+    _order_streams(streams, before=True)   # (dst may be memory the caller's stream still writes)
     for attempt in range(2):
+        if X.indices.dtype != np.int32 and X.indices.size and \
+                (X.indices.min() < 0 or X.indices.max() >= Gn):
+            # (checked before the conversion to int32, which would wrap them)
+            raise ValueError('X has column indices outside [0, num_genes)')
         data = np.ascontiguousarray(X.data, dtype=np.float32)
         indices = np.ascontiguousarray(X.indices, dtype=np.int32)
         indptr = np.ascontiguousarray(X.indptr, dtype=np.int64)
         # the native code trusts the row pointers to delimit the data
-        if len(indptr) != N + 1 or indptr[0] != 0 or \
+        if data.ndim != 1 or indices.ndim != 1 or indptr.ndim != 1 or \
+                len(indptr) != N + 1 or indptr[0] != 0 or \
                 indptr[-1] > min(len(data), len(indices)) or \
                 np.any(indptr[1:] < indptr[:-1]):
             raise ValueError('X is not a valid CSR matrix: its row pointers '
@@ -568,7 +577,8 @@ def pca_gpu(X, num_PCs=50, *, max_value=None, chunk_size=None,
                 Gn, d, float(max_value or 0), int(chunk_size or 0),
                 int(num_threads), int(device), int(dst.on_device),
                 int(bool(return_info)), dst.ptr, comps.ctypes.data,
-                var.ctypes.data, ctypes.byref(total), timings.ctypes.data)
+                var.ctypes.data, ctypes.byref(total), timings.ctypes.data,
+                mean.ctypes.data, std.ctypes.data)
         if rc != -2 or attempt:
             break
         X = X.copy()  # rows with unsorted or duplicate column indices
@@ -584,7 +594,7 @@ def pca_gpu(X, num_PCs=50, *, max_value=None, chunk_size=None,
     if return_info:
         return dst.obj, dict(
             components=comps, explained_variance=var,
-            explained_variance_ratio=var / total.value,
+            explained_variance_ratio=var / total.value, mean=mean, std=std,
             statistics=timings[0], gram=timings[1], eigh=timings[2],
             project=timings[3])
     return dst.obj
@@ -610,6 +620,14 @@ def warmup(num_cells=0, num_PCs=50, num_batches=2, *, num_clusters=None,
                     `eharmonize_gpu` / `pca_gpu` call made before it finishes
                     simply waits for it.
     """
+    num_cells = check_int(num_cells, 'num_cells', 0, 2**31 // 32 - 1)
+    num_PCs = check_int(num_PCs, 'num_PCs', 1)
+    if num_cells:
+        num_batches = check_int(num_batches, 'num_batches', 1, num_cells)
+        if num_clusters is not None:
+            num_clusters = check_int(num_clusters, 'num_clusters', 1, num_cells)
+        block_proportion = check_float(block_proportion, 'block_proportion',
+                                       lower=0, lower_open=True, upper=1)
     if background:
         t = threading.Thread(target=warmup, daemon=True, kwargs=dict(
             num_cells=num_cells, num_PCs=num_PCs, num_batches=num_batches,

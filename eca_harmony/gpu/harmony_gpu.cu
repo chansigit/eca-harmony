@@ -976,13 +976,23 @@ struct Gpu {
 // The failed CUDA-library call behind a nonzero return, for hg_last_error; our own
 // functions (CK(dalloc(...)) etc.) return line numbers and leave the inner message.
 thread_local char g_err[512];
+#if CUDART_VERSION >= 11050   // (cublasGetStatusString is new in CUDA 11.4.2)
+#define CUBLAS_STRING(c) cublasGetStatusString((cublasStatus_t)(c))
+#else
+#define CUBLAS_STRING(c) "cuBLAS error"
+#endif
 void note_err(const char* expr, int code, int line) {
-    const char* what = !strncmp(expr, "cublas", 6) ? cublasGetStatusString((cublasStatus_t)code)
+    const char* what = !strncmp(expr, "cublas", 6) ? CUBLAS_STRING(code)
                      : !strncmp(expr, "cusolver", 8) ? "cuSOLVER error"
                      : cudaGetErrorString((cudaError_t)code);
     snprintf(g_err, sizeof g_err, "%s failed with %d (%s) at line %d", expr, code, what, line);
 }
-#define CK(x) do { int ck_ = (int)(x); if (ck_ != 0) { if (!strncmp(#x, "cu", 2)) note_err(#x, ck_, __LINE__); \
+// a CUDA runtime, cuBLAS or cuSOLVER call (not a local such as cuda_err)
+bool lib_call(const char* e) {
+    return (!strncmp(e, "cuda", 4) && e[4] >= 'A' && e[4] <= 'Z') || !strncmp(e, "cublas", 6) ||
+           !strncmp(e, "cusolver", 8);
+}
+#define CK(x) do { int ck_ = (int)(x); if (ck_ != 0) { if (lib_call(#x)) note_err(#x, ck_, __LINE__); \
                                                 return __LINE__; } } while (0)
 
 template <class T> int dalloc(T*& p, size_t n) {
@@ -1310,19 +1320,32 @@ inline int assign(const void* Zb, const float* Y, const float* L, const int* lab
 
 // 1 if half-precision storage is usable on the current device: tensor cores
 // (compute capability >= 7.0) and a cuBLAS that accepts the two products.
+// -1 if the probe itself fails (no memory for it, a broken context): that says
+// nothing about the device, so the caller must not remember the answer.
 int half_ok() {
     cudaDeviceProp pr; int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || cudaGetDeviceProperties(&pr, dev) != cudaSuccess || pr.major < 7) return 0;
+    if (int e = cudaGetDevice(&dev)) { note_err("cudaGetDevice", e, __LINE__); return -1; }
+    if (int e = cudaGetDeviceProperties(&pr, dev)) { note_err("cudaGetDeviceProperties", e, __LINE__); return -1; }
+    if (pr.major < 7) return 0;
     __half* a = nullptr; float* o = nullptr;
-    if (cudaMalloc(&a, 64 * sizeof(__half)) != cudaSuccess || cudaMalloc(&o, 16 * sizeof(float)) != cudaSuccess) return 0;
+    int e = cudaMalloc(&a, 64 * sizeof(__half));
+    if (!e) e = cudaMalloc(&o, 16 * sizeof(float));
+    if (e) {
+        note_err("cudaMalloc", e, __LINE__);
+        cudaFree(a); cudaGetLastError();   // (the error as in dalloc)
+        return -1;
+    }
     cudaMemset(a, 0, 64 * sizeof(__half));
-    int ok = cublasGemmEx(G.h, CUBLAS_OP_T, CUBLAS_OP_N, 4, 4, 4, &ONE, a, CUDA_R_16F, 4, a + 16, CUDA_R_16F, 4, &ZERO,
-                          a + 32, CUDA_R_16F, 4, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS &&
-             cublasGemmEx(G.h, CUBLAS_OP_N, CUBLAS_OP_T, 4, 4, 4, &ONE, a, CUDA_R_16F, 4, a + 16, CUDA_R_16F, 4, &ZERO,
-                          o, CUDA_R_32F, 4, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS &&
-             cudaDeviceSynchronize() == cudaSuccess;
+    cublasStatus_t st = cublasGemmEx(G.h, CUBLAS_OP_T, CUBLAS_OP_N, 4, 4, 4, &ONE, a, CUDA_R_16F, 4, a + 16, CUDA_R_16F, 4,
+                                     &ZERO, a + 32, CUDA_R_16F, 4, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    if (st == CUBLAS_STATUS_SUCCESS)
+        st = cublasGemmEx(G.h, CUBLAS_OP_N, CUBLAS_OP_T, 4, 4, 4, &ONE, a, CUDA_R_16F, 4, a + 16, CUDA_R_16F, 4, &ZERO,
+                          o, CUDA_R_32F, 4, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    e = cudaDeviceSynchronize();
     cudaFree(a); cudaFree(o);
-    return ok;
+    if (e) { note_err("cudaDeviceSynchronize", e, __LINE__); return -1; }
+    if (st == CUBLAS_STATUS_ALLOC_FAILED) { note_err("cublasGemmEx", st, __LINE__); return -1; }
+    return st == CUBLAS_STATUS_SUCCESS;
 }
 
 }  // namespace
@@ -1414,9 +1437,10 @@ int pca_ensure(long long nnz, long long N, int Gn, int d, int nc, int host_out) 
     if ((size_t)nc * Gn > P.cap_dense) { P.cap_dense = 0; CK(dalloc(P.dense, (size_t)nc * Gn)); P.cap_dense = (size_t)nc * Gn; }
     if ((size_t)nc > P.cap_ones) {
         P.cap_ones = 0;
-        CK(dalloc(P.ones, nc)); P.cap_ones = nc;
+        CK(dalloc(P.ones, nc));
         std::vector<float> o(nc, 1.f);
         CK(cudaMemcpy(P.ones, o.data(), nc * sizeof(float), cudaMemcpyHostToDevice));
+        P.cap_ones = nc;   // (only now: a retry after a failed copy must fill it again)
     }
     if (host_out && (size_t)N * d > P.cap_out) { P.cap_out = 0; CK(dalloc(P.out, (size_t)N * d)); P.cap_out = (size_t)N * d; }
     if (Gn != P.Gn) {
@@ -1464,10 +1488,11 @@ extern "C" int hg_half_supported(int device) {
 // components (optional): (d x Gn) loadings; variance (optional): d explained
 // variances; total_var: sum of all Gn variances (after scaling and clipping).
 // timings: [statistics + staging, Gram matrix, eigendecomposition, projection (+ download)]
+// mean, std (optional): Gn values, the scaling applied, (x - mean) / std (std 1 for a constant gene).
 extern "C" int hg_pca(const float* data, const int32_t* indices, const int64_t* indptr, long long N_,
                       int Gn, int d, float max_value, long long chunk_rows, int nthreads, int device,
                       int out_dev, int profile, float* out, float* components, float* variance,
-                      double* total_var, double* timings) {
+                      double* total_var, double* timings, double* mean, double* std_out) {
     const int N = (int)N_;
     const long long nnz = indptr[N];
     double t0 = now();
@@ -1493,7 +1518,7 @@ extern "C" int hg_pca(const float* data, const int32_t* indices, const int64_t* 
     std::vector<std::atomic<char>> staged(nch);
     for (auto& f : staged) f.store(0);
     std::atomic<int> next_stage(0), next_stat(0), stats_done(0), claimed(0), err(0), cuda_err(0);
-    std::vector<double> sum(Gn, 0.0), sq(Gn, 0.0), mean(Gn);
+    std::vector<double> sum(Gn, 0.0), sq(Gn, 0.0);
     std::mutex red;
     auto queue_chunk = [&](int c, bool gram) -> int {
         int r0 = c * nc, n = std::min(nc, N - r0);
@@ -1564,7 +1589,9 @@ extern "C" int hg_pca(const float* data, const int32_t* indices, const int64_t* 
                     double sd = var > 0 ? std::sqrt(var) : 0;
                     if (!(m == m) || !(sd < 1e300)) err = 3;
                     if (!(sd > 1e-12)) sd = 1;
-                    mean[g] = m; a[g] = (float)(1 / sd); b[g] = (float)(-m / sd);
+                    if (mean) mean[g] = m;
+                    if (std_out) std_out[g] = sd;
+                    a[g] = (float)(1 / sd); b[g] = (float)(-m / sd);
                     base[g] = std::max(-maxv, std::min(b[g], maxv));
                 }
                 // (pageable source: these return once the data is staged, so the vectors can go)

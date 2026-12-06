@@ -29,11 +29,17 @@ def _dense(codes: np.ndarray, num_codes: int) -> tuple[np.ndarray, int]:
 
 
 def _sorted_rank(values) -> np.ndarray:
-    """rank[i] = position of the distinct label values[i] in sorted order."""
-    if isinstance(values, np.ndarray) and values.dtype.kind != 'O':
-        order = np.argsort(values, kind='stable')
-    else:
-        order = sorted(range(len(values)), key=values.__getitem__)
+    """
+    rank[i] = position of the distinct label values[i] in sorted order; for
+    labels that do not compare (such as 1 and 'A'), their order as given.
+    """
+    try:
+        if isinstance(values, np.ndarray) and values.dtype.kind != 'O':
+            order = np.argsort(values, kind='stable')
+        else:
+            order = sorted(range(len(values)), key=values.__getitem__)
+    except TypeError:
+        return np.arange(len(values), dtype=np.int32)
     rank = np.empty(len(values), np.int32)
     rank[order] = np.arange(len(values), dtype=np.int32)
     return rank
@@ -51,11 +57,7 @@ def _from_categorical(codes, categories) -> tuple[np.ndarray, int]:
         raise ValueError('batch_labels contains missing values')
     num_categories = len(categories)
     used = np.flatnonzero(np.bincount(codes, minlength=num_categories))
-    values = np.asarray(categories)[used]
-    try:
-        rank = _sorted_rank(values)
-    except TypeError:  # categories of types that do not compare: their order
-        rank = np.arange(len(used), dtype=np.int32)
+    rank = _sorted_rank(np.asarray(categories)[used])
     table = np.zeros(num_categories, np.int32)
     table[used] = rank
     return np.ascontiguousarray(table[codes]), len(used)
@@ -64,7 +66,8 @@ def _from_categorical(codes, categories) -> tuple[np.ndarray, int]:
 def factorize(labels) -> tuple[np.ndarray, int]:
     """
     Labels -> (codes, number of distinct labels): the codes are 0, 1, 2, ... in
-    sorted label order, as a C-contiguous int32 array.
+    sorted label order (labels that do not compare, such as 1 and 'A' in an
+    object array: in order of first appearance), as a C-contiguous int32 array.
 
     Takes anything `np.asarray` does, and a pandas Categorical or categorical
     Series, whose codes are used as they are. Integers spanning a small range
