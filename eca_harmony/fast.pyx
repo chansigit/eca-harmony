@@ -109,9 +109,10 @@ cdef extern from * nogil:
     static inline void add_row(float* __restrict__ a, const float* __restrict__ x, int d) {
         for (int j = 0; j < d; j++) a[j] += x[j];
     }
+    // (in double, so that whether the compiler fuses it into FMAs does not show)
     static inline void ema_step(float* __restrict__ c, const float* __restrict__ s, double* __restrict__ p,
                                 float inv_n, float w, int d) {
-        for (int j = 0; j < d; j++) c[j] += w * (s[j] * inv_n - c[j]);
+        for (int j = 0; j < d; j++) c[j] = (float) (c[j] + (double) w * ((double) s[j] * inv_n - c[j]));
         if (p) for (int j = 0; j < d; j++) p[j] += s[j];
     }
     // The caller's PCs are read where they are: `base` points at their first
@@ -248,8 +249,10 @@ cdef inline bint bad_norm(float q) noexcept nogil:
 cdef inline float inv_norm(float q) noexcept nogil:
     # 1 / sqrt(q) for a row's sum of squares, 0 for a zero row: a centroid
     # whose cells cancel out (or a corrected row that is exactly zero) stays
-    # zero instead of becoming NaN, and is then equally far from every cell
-    return <float> 1 / sqrt(q) if q > 0 else 0
+    # zero instead of becoming NaN, and is then equally far from every cell.
+    # In double: under -Ofast a float 1/sqrt becomes rsqrt plus a Newton step,
+    # whose bits differ between Intel and AMD CPUs.
+    return <float> (1 / sqrt(<double> q)) if q > 0 else 0
 
 
 cdef inline bint finite64(double x) noexcept nogil:
@@ -404,6 +407,7 @@ def prepare(PCs, const int[::1] batch, const int B,
     cdef int i, j, p, q, s, e, b, k, bad = 0, half = 1
     cdef unsigned long long key = mix(seed * <unsigned long long> 0x2545F4914F6CDD1D + 1234567)
     cdef float norm, amax
+    cdef double dnorm
     cdef int* perm = <int*> malloc(<size_t> N * sizeof(int))
     cdef int* cur
     cdef float* row
@@ -441,12 +445,16 @@ def prepare(PCs, const int[::1] batch, const int B,
                 if p + 8 < N:
                     prefetch_row(base, step, dbl, order[p + 8], d)
                 fetch_row(base, step, dbl, order[p], d, row)
-                norm = 0
+                # in double: the products are exact there, so the order the
+                # compiler sums them in no longer shows in the float result
+                # (e-means would enlarge a last-bit difference)
+                dnorm = 0
                 for j in range(d):
-                    norm = norm + row[j] * row[j]
+                    dnorm = dnorm + <double> row[j] * row[j]
+                norm = <float> dnorm
                 if bad_norm(norm):
                     bad |= 1
-                norm = inv_norm(norm)
+                norm = <float> (1 / sqrt(dnorm)) if dnorm > 0 else 0
                 if h16:
                     amax = 0
                     for j in range(d):
@@ -652,7 +660,7 @@ def emeans(const float[:, ::1] X, float[:, ::1] Y, const double num_epochs,
     cdef int CH = 256, i, j, k, t, ch, n, a, q, e, nch, begin, rows, bsz, nsplit, half = 1
     cdef int whole = <int> num_epochs, nepoch, total_steps = 0, step = 0, last
     cdef float m, v, one = 1
-    cdef double alpha, mass, w, total, thr, u, best_key
+    cdef double alpha, mass, w, total, thr, u, best_key, dv
     cdef float* rb
     cdef float* r
     cdef unsigned long long state = seed * <unsigned long long> 0x9E3779B97F4A7C15 + 0x1234567, key
@@ -716,11 +724,11 @@ def emeans(const float[:, ::1] X, float[:, ::1] Y, const double num_epochs,
                 bsz = min(B, rows - begin)
                 nch = (bsz + CH - 1) / CH
                 for k in range(K):
-                    v = 0
+                    dv = 0   # (in double, as in prepare)
                     for j in range(d):
-                        v = v + Y[k, j] * Y[k, j]
+                        dv = dv + <double> Y[k, j] * Y[k, j]
                         Yt[j, k] = Y[k, j]
-                    cn[k] = <float> 0.5 * v
+                    cn[k] = <float> (0.5 * dv)
                 # ---- the batch: fetch its rows and find their nearest centroids
                 # (in parallel; a batch is a few chunks)
                 for ch in prange(nch, schedule='static', num_threads=T):

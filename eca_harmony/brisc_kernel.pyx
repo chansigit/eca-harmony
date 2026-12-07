@@ -120,7 +120,7 @@ cdef inline void normalize_rows_inplace_parallel(
         norm = 0
         for j in range(num_columns):
             norm = norm + arr[i, j] * arr[i, j]
-        norm = <float> 1 / sqrt(norm)
+        norm = <float> (1 / sqrt(<double> norm))
         for j in range(num_columns):
             arr[i, j] = arr[i, j] * norm
 
@@ -141,7 +141,7 @@ def normalize_rows(const float[:, ::1] arr,
             norm = 0
             for j in range(num_columns):
                 norm += arr[i, j] * arr[i, j]
-            norm = <float> 1 / sqrt(norm)
+            norm = <float> (1 / sqrt(<double> norm))
             for j in range(num_columns):
                 out[i, j] = arr[i, j] * norm
     else:
@@ -149,7 +149,7 @@ def normalize_rows(const float[:, ::1] arr,
             norm = 0
             for j in range(num_columns):
                 norm = norm + arr[i, j] * arr[i, j]
-            norm = <float> 1 / sqrt(norm)
+            norm = <float> (1 / sqrt(<double> norm))
             for j in range(num_columns):
                 out[i, j] = arr[i, j] * norm
 
@@ -556,7 +556,7 @@ def harmony(const float[:, ::1] PCs,
                             Y[i, j] = total
                             Y_sum[i, j] = total
                             norm = norm + total * total
-                        norm = <float> 1 / sqrt(norm)
+                        norm = <float> (1 / sqrt(<double> norm))
                         for j in range(num_PCs):
                             Y[i, j] *= norm
 
@@ -774,7 +774,7 @@ def harmony(const float[:, ::1] PCs,
                                     total = total + Y_chunk[chunk_index, i, j]
                                 Y_sum[i, j] = total
                                 norm = norm + total * total
-                            norm = <float> 1 / sqrt(norm)
+                            norm = <float> (1 / sqrt(<double> norm))
                             for j in range(num_PCs):
                                 Y[i, j] = Y_sum[i, j] * norm
                 if compute_Y:
@@ -989,7 +989,7 @@ def harmony(const float[:, ::1] PCs,
                                     norm = norm + \
                                         Z_chunk[thread_index, i, j] * \
                                         Z_chunk[thread_index, i, j]
-                                norm = <float> 1 / sqrt(norm)
+                                norm = <float> (1 / sqrt(<double> norm))
                                 for j in range(num_PCs):
                                     Z_chunk[thread_index, i, j] = \
                                         Z_chunk[thread_index, i, j] * norm
