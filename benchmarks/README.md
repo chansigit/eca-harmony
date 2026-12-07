@@ -24,7 +24,7 @@ at a time; run it on a GPU no one else is using, since times and memory are meas
 
    ```bash
    python -m venv eca && . eca/bin/activate
-   pip install eca-harmony==0.2.5
+   pip install eca-harmony==0.2.6
    pip install nvidia-cublas-cu12 nvidia-cusolver-cu12 cupy-cuda12x pytest
    ```
 
