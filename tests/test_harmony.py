@@ -623,3 +623,33 @@ def test_info_counts_a_partial_kmeans_pass():
     PCs, batch, _ = make_data(n_per=300)
     _, info = eharmonize(PCs, batch, kmeans_epochs=0.5, return_info=True)
     assert info['kmeans_iterations'] == 1   # was int(0.5) = 0; the GPU reports passes begun
+
+
+def test_threads_pinned_for_the_call_only():
+    # one thread per CPU of this thread's set: pinned (thread 0 on the first
+    # CPU), the set back after it; with fewer threads nothing is pinned
+    from eca_harmony import eharmonize, fast
+    cpus = os.sched_getaffinity(0)
+    if len(cpus) < 2:
+        pytest.skip('needs two CPUs')
+    handle = fast.pin_threads(len(cpus))
+    try:
+        assert handle and os.sched_getaffinity(0) == {min(cpus)}
+    finally:
+        fast.unpin_threads(len(cpus), handle)
+    assert os.sched_getaffinity(0) == cpus
+    assert fast.pin_threads(len(cpus) - 1) == 0
+    PCs, batch, _ = make_data(n_per=300)
+    eharmonize(PCs, batch, num_threads=len(cpus))
+    assert os.sched_getaffinity(0) == cpus
+
+
+def test_all_cpus_by_default_under_omp_proc_bind():
+    # libgomp binds the loading thread to one CPU under OMP_PROC_BIND; the
+    # default thread count comes from the mask, which was then 1
+    import subprocess, sys
+    code = ('import os; n = len(os.sched_getaffinity(0)); import eca_harmony; '
+            'print(len(os.sched_getaffinity(0)) == n)')
+    run = subprocess.run([sys.executable, '-c', code], env=subprocess_env(OMP_PROC_BIND='close'),
+                         capture_output=True, text=True, timeout=300)
+    assert run.returncode == 0 and run.stdout.strip() == 'True', run.stderr[-500:]

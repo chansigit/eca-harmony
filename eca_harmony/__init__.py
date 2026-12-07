@@ -14,17 +14,20 @@ import os
 from .threadpoolctl import brisc_blas, threadpool_limits
 
 # On Linux with thread pinning enabled, MKL BLAS narrows the thread affinity
-# mask to one core when first executed; run a BLAS call, then put back the
-# mask from before it (brisc/__init__.py widens it to every CPU instead, which
-# undid a mask the user had set, e.g. with taskset)
-if hasattr(os, 'sched_setaffinity'):
+# mask to one core when first executed, and so does libgomp under
+# OMP_PROC_BIND when it is loaded (by .api), which made the default thread
+# count 1; run a BLAS call and load .api, then put back the mask from before
+# them (brisc/__init__.py widens it to every CPU instead, which undid a mask
+# the user had set, e.g. with taskset)
+_affinity = os.sched_getaffinity(0) if hasattr(os, 'sched_setaffinity') else None
+if _affinity is not None:
     import numpy as _np
-    _affinity = os.sched_getaffinity(0)
     _np.linalg.svd([[0]])
-    if os.sched_getaffinity(0) != _affinity:
-        os.sched_setaffinity(0, _affinity)
-    del _affinity
 
 from .api import eharmonize
+
+if _affinity is not None and os.sched_getaffinity(0) != _affinity:
+    os.sched_setaffinity(0, _affinity)
+del _affinity
 
 __all__ = ['eharmonize']

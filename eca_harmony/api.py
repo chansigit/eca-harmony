@@ -69,6 +69,16 @@ def _single_threaded_blas(num_threads: int):
                 _limits_active.clear()
 
 
+@contextlib.contextmanager
+def _pinned(num_threads: int):
+    # the team pinned for the iterations, when it has one thread per CPU (fast.pyx, eh_pin)
+    handle = _fast.pin_threads(num_threads)
+    try:
+        yield
+    finally:
+        _fast.unpin_threads(num_threads, handle)
+
+
 def _signed64(seed: int) -> int:
     """Any integer seed as a signed 64-bit value (what `kmeans()` takes)."""
     return (seed + 2**63) % 2**64 - 2**63
@@ -297,7 +307,7 @@ def eharmonize(PCs: np.ndarray,
             if half else np.ascontiguousarray(Z[::step])
     Y = np.empty((num_clusters, num_PCs), dtype=np.float32)
     # (the BLAS, where it is used, is called from the kernel's own threads)
-    with _single_threaded_blas(num_threads):
+    with _single_threaded_blas(num_threads), _pinned(num_threads):
         if kmeans_epochs > 0:
             # e-means: moving-average centroids updated batch by batch
             _fast.emeans(sample, Y, kmeans_epochs, seed % 2**64,

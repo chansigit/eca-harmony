@@ -147,6 +147,66 @@ cdef extern from * nogil:
     int FAST_HAVE_F16C
 
 
+
+cdef extern from * nogil:
+    """
+    #if defined(__linux__) && defined(_OPENMP)
+    #include <omp.h>
+    #include <pthread.h>
+    #include <sched.h>
+    #include <stdlib.h>
+    // When the team has one thread per CPU of the calling thread's set, thread t
+    // runs only on the t-th of those CPUs until eh_unpin gives every thread the
+    // set back (eca-neighbors' and eca-umap's rule). Unpinned, the threads that
+    // spin at the barriers get stacked on one CPU by the scheduler now and then:
+    // on 16 CPUs of a shared node 15 of 40 runs on 440,000 cells took 0.5-2.4 s
+    // instead of 0.28 s. With fewer threads nothing is pinned, nor inside a
+    // parallel region. Returns the saved set, or NULL when nothing was pinned.
+    static void* eh_pin(int threads) {
+        cpu_set_t* set = (cpu_set_t*) malloc(sizeof(cpu_set_t));
+        if (!set) return NULL;
+        if (threads < 2 || omp_in_parallel() || sched_getaffinity(0, sizeof(*set), set) ||
+            CPU_COUNT(set) != threads) { free(set); return NULL; }
+        int cpus[CPU_SETSIZE], nc = 0, full = 0;
+        for (int c = 0; c < CPU_SETSIZE; c++) if (CPU_ISSET(c, set)) cpus[nc++] = c;
+        #pragma omp parallel num_threads(threads)
+        {
+            if (omp_get_num_threads() == threads) {
+                cpu_set_t one;
+                CPU_ZERO(&one);
+                CPU_SET(cpus[omp_get_thread_num()], &one);
+                pthread_setaffinity_np(pthread_self(), sizeof(one), &one);
+            }
+            #pragma omp master
+            full = omp_get_num_threads() == threads;
+        }
+        if (!full) { free(set); return NULL; }
+        return set;
+    }
+    static void eh_unpin(int threads, void* saved) {
+        if (!saved) return;
+        #pragma omp parallel num_threads(threads)
+        pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), (cpu_set_t*) saved);
+        free(saved);
+    }
+    #else
+    static void* eh_pin(int threads) { return NULL; }
+    static void eh_unpin(int threads, void* saved) {}
+    #endif
+    """
+    void* eh_pin(int threads)
+    void eh_unpin(int threads, void* saved)
+
+
+def pin_threads(int n):
+    """Pin a team of `n` threads, one per CPU, if that is all of this thread's CPUs (see eh_pin); a handle for unpin_threads."""
+    return <size_t> eh_pin(n)
+
+
+def unpin_threads(int n, size_t handle):
+    """Give the team of `n` threads the CPU set from before pin_threads back."""
+    eh_unpin(n, <void*> handle)
+
 cdef extern from "gemm_kernels.h" nogil:
     int gk_level()
     int gk_pad(int level, int K)
