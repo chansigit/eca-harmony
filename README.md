@@ -1,6 +1,7 @@
 # eca-harmony
 
 [![Release](https://img.shields.io/github/v/release/chansigit/eca-harmony)](https://github.com/chansigit/eca-harmony/releases/latest)
+[![PyPI](https://img.shields.io/pypi/v/eca-harmony)](https://pypi.org/project/eca-harmony/)
 ![Python](https://img.shields.io/badge/python-3.10%E2%80%933.14-blue)
 ![Platform](https://img.shields.io/badge/platform-Linux%20x86--64-lightgrey)
 ![CUDA](https://img.shields.io/badge/CUDA-12-76b900)
@@ -49,14 +50,21 @@ Z = eharmonize_gpu(PCs, batch_labels)              # NumPy, CuPy or PyTorch arra
 
 ## Installation
 
-Each release has wheels for Linux x86-64 (CPython 3.10 to 3.14, glibc 2.28 or
-later) with the CPU and the GPU part. Pick the file for your Python on the
-[releases page](https://github.com/chansigit/eca-harmony/releases/latest):
+From PyPI, as wheels for Linux x86-64 with the CPU and the GPU part:
 
 ```bash
-pip install https://github.com/chansigit/eca-harmony/releases/download/v0.2.5/eca_harmony-0.2.5-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
+pip install eca-harmony
 pip install nvidia-cublas-cu12 nvidia-cusolver-cu12   # for the GPU part, unless CUDA 12 is installed
 ```
+
+- **glibc 2.28 or later** (Rocky/RHEL 8+, Ubuntu 20.04+, Debian 11+): CPython 3.10 to 3.14.
+- **glibc 2.17 to 2.27** (CentOS 7 and the like): CPython 3.10 to 3.13. pip picks these wheels
+  by itself. Add `--prefer-binary` (`pip install --prefer-binary eca-harmony`): the newest
+  NumPy has no wheel for glibc 2.17, and without it pip tries to compile NumPy from source
+  instead of taking NumPy 2.2. On these systems the CPU results differ slightly from those
+  on newer ones; see [Notes and limitations](#notes-and-limitations).
+
+The same files are on the [releases page](https://github.com/chansigit/eca-harmony/releases/latest).
 
 **Requirements**
 
@@ -392,6 +400,13 @@ per cell, which costs more than any of the products.
   the same, done in another order. The speed figures for the AVX2 kernels
   come from an AVX-512 CPU with the build restricted to Haswell instructions.
   The test suite passes on AVX2-only CPUs.
+- **The glibc 2.17 wheels give slightly different CPU results.** The wheels for
+  glibc 2.28 and later evaluate a few logarithms and exponentials outside the
+  kernels with glibc's vector math library, which glibc 2.17 lacks; there they
+  are evaluated one at a time, with other rounding. On three real inputs the
+  embedding then differed by 1e-7 to 2e-4 relative (50,000 and 439,891 cells)
+  and by up to 1.5e-2 (7,652 cells, two iterations), where another seed changes
+  it by 2-5e-2. GPU results are the same in both.
 - **One batch variable only.** To correct for several variables at once use
   rapids-singlecell or the original Harmony.
 - **The correction is fitted one pass early.** The ridge regression uses the
