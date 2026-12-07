@@ -395,18 +395,26 @@ per cell, which costs more than any of the products.
   and thread count, and slightly different ones for another thread count. Two
   GPU runs with the same seed differ by about 2e-5 to 5e-5 (half) or 1e-7
   (float32).
-- **Results differ in the last digits between CPUs** with AVX-512, with AVX2
-  only, and with neither: about 1e-5 relative in float32. The arithmetic is
-  the same, done in another order. The speed figures for the AVX2 kernels
-  come from an AVX-512 CPU with the build restricted to Haswell instructions.
-  The test suite passes on AVX2-only CPUs.
-- **The glibc 2.17 wheels give slightly different CPU results.** The wheels for
-  glibc 2.28 and later evaluate a few logarithms and exponentials outside the
-  kernels with glibc's vector math library, which glibc 2.17 lacks; there they
-  are evaluated one at a time, with other rounding. On three real inputs the
-  embedding then differed by 1e-7 to 2e-4 relative (50,000 and 439,891 cells)
-  and by up to 1.5e-2 (7,652 cells, two iterations), where another seed changes
-  it by 2-5e-2. GPU results are the same in both.
+- **CPU results differ between CPU models and between builds.** The CPU
+  version's arithmetic is rounded differently on another CPU model, and by a
+  wheel built with another compiler. The k-means initialisation can turn
+  these last-bit differences into larger ones, most on small inputs that
+  take few iterations. Relative difference of the embedding from that of the
+  glibc 2.28 wheel on an Intel Xeon Gold 5118, over seeds 0 and 1 in float32
+  and half:
+
+  | input | same wheel, AMD EPYC 8224P | glibc 2.17 wheel, same CPU | another seed |
+  |---|---|---|---|
+  | 7,652 cells, 2 iterations | 4e-7 to 1e-2 | 3e-3 to 1e-2 | 5e-2 |
+  | 50,000 cells | 1e-7 to 2e-5 | 1e-7 to 6e-7 | 3.5e-2 |
+  | 439,891 cells | 6e-7 to 2e-4 | 5e-7 to 2e-4 | 2.3e-2 |
+
+  The glibc 2.17 wheels are built with gcc 10, the others with gcc 14; a
+  gcc 14 build without glibc's vector math library, which glibc 2.17 lacks,
+  gave the glibc 2.28 wheel's results to 1e-7. GPU results are the same with
+  both wheels. The speed figures for the AVX2 kernels come from an AVX-512
+  CPU with the build restricted to Haswell instructions. The test suite
+  passes on AVX2-only CPUs.
 - **One batch variable only.** To correct for several variables at once use
   rapids-singlecell or the original Harmony.
 - **The correction is fitted one pass early.** The ridge regression uses the
