@@ -61,8 +61,8 @@ pip install nvidia-cublas-cu12 nvidia-cusolver-cu12   # for the GPU part, unless
 - **glibc 2.17 to 2.27** (CentOS 7 and the like): CPython 3.10 to 3.13. pip picks these wheels
   by itself. Add `--prefer-binary` (`pip install --prefer-binary eca-harmony`): the newest
   NumPy has no wheel for glibc 2.17, and without it pip tries to compile NumPy from source
-  instead of taking NumPy 2.2. On these systems the CPU results differ slightly from those
-  on newer ones; see [Notes and limitations](#notes-and-limitations).
+  instead of taking NumPy 2.2. These wheels give the same results as the others
+  (to about 1e-7; see [Notes and limitations](#notes-and-limitations)).
 
 The same files are on the [releases page](https://github.com/chansigit/eca-harmony/releases/latest).
 
@@ -395,26 +395,35 @@ per cell, which costs more than any of the products.
   and thread count, and slightly different ones for another thread count. Two
   GPU runs with the same seed differ by about 2e-5 to 5e-5 (half) or 1e-7
   (float32).
-- **CPU results differ between CPU models and between builds.** The CPU
-  version's arithmetic is rounded differently on another CPU model, and by a
-  wheel built with another compiler. The k-means initialisation can turn
-  these last-bit differences into larger ones, most on small inputs that
-  take few iterations. Relative difference of the embedding from that of the
-  glibc 2.28 wheel on an Intel Xeon Gold 5118, over seeds 0 and 1 in float32
-  and half:
+- **The same CPU results on every CPU model and with both wheels (since
+  0.2.6).** The steps whose rounding used to depend on the CPU model or the
+  compiler (a reciprocal square root, the row norms, and e-means' centroid
+  norms and updates) are computed in double. The k-means initialisation
+  enlarges last-bit differences, so before 0.2.6 the same wheel gave results
+  up to 1e-2 apart on an Intel and an AMD CPU, and the glibc 2.17 wheels
+  (gcc 10) differed as much from the others (gcc 14). Now, across an Intel
+  Xeon Gold 5118 and an AMD EPYC 8224P with both wheels, the embeddings
+  differ by at most 7e-7 (relative; seeds 0 and 1, float32 and half), at the
+  same speed. 0.2.6's CPU results differ once from 0.2.5's:
 
-  | input | same wheel, AMD EPYC 8224P | glibc 2.17 wheel, same CPU | another seed |
-  |---|---|---|---|
-  | 7,652 cells, 2 iterations | 4e-7 to 1e-2 | 3e-3 to 1e-2 | 5e-2 |
-  | 50,000 cells | 1e-7 to 2e-5 | 1e-7 to 6e-7 | 3.5e-2 |
-  | 439,891 cells | 6e-7 to 2e-4 | 5e-7 to 2e-4 | 2.3e-2 |
+  | input | 0.2.6 against 0.2.5 | another seed |
+  |---|---|---|
+  | 7,652 cells, 2 iterations | 6e-3 to 1.2e-2 | 5e-2 |
+  | 50,000 cells | 2e-7 to 2e-5 | 3.5e-2 |
+  | 439,891 cells | 5e-7 to 3e-4 | 2.3e-2 |
 
-  The glibc 2.17 wheels are built with gcc 10, the others with gcc 14; a
-  gcc 14 build without glibc's vector math library, which glibc 2.17 lacks,
-  gave the glibc 2.28 wheel's results to 1e-7. GPU results are the same with
-  both wheels. The speed figures for the AVX2 kernels come from an AVX-512
-  CPU with the build restricted to Haswell instructions. The test suite
-  passes on AVX2-only CPUs.
+  The GPU version is unchanged. The speed figures for the AVX2 kernels come
+  from an AVX-512 CPU with the build restricted to Haswell instructions. The
+  test suite passes on AVX2-only CPUs.
+- **Threads.** `num_threads=-1` (the default) takes the CPUs of the
+  process's affinity mask (one thread per physical core below two million
+  cells). When the threads are as many as those CPUs, each is pinned to one
+  CPU for the iterations and released afterwards; unpinned threads were
+  sometimes up to 9 times slower on a busy node. With `OMP_PROC_BIND` set,
+  OpenMP binds the importing thread to one CPU; eca-harmony puts the mask
+  back after loading, but it cannot when an OpenMP library loaded earlier
+  (such as a NumPy built against an OpenMP OpenBLAS) has already narrowed it.
+  Leave `OMP_PROC_BIND` unset in that case.
 - **One batch variable only.** To correct for several variables at once use
   rapids-singlecell or the original Harmony.
 - **The correction is fitted one pass early.** The ridge regression uses the
