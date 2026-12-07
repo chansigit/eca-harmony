@@ -62,7 +62,7 @@ pip install nvidia-cublas-cu12 nvidia-cusolver-cu12   # for the GPU part, unless
   by itself. Add `--prefer-binary` (`pip install --prefer-binary eca-harmony`): the newest
   NumPy has no wheel for glibc 2.17, and without it pip tries to compile NumPy from source
   instead of taking NumPy 2.2. These wheels give the same results as the others
-  (to about 1e-7; see [Notes and limitations](#notes-and-limitations)).
+  to within 1e-6 (see [Notes and limitations](#notes-and-limitations)).
 
 The same files are on the [releases page](https://github.com/chansigit/eca-harmony/releases/latest).
 
@@ -395,8 +395,8 @@ per cell, which costs more than any of the products.
   and thread count, and slightly different ones for another thread count. Two
   GPU runs with the same seed differ by about 2e-5 to 5e-5 (half) or 1e-7
   (float32).
-- **The same CPU results on every CPU model and with both wheels (since
-  0.2.6).** The steps whose rounding used to depend on the CPU model or the
+- **Nearly the same CPU results on every CPU model and with both wheels
+  (since 0.2.6).** The steps whose rounding used to depend on the CPU model or the
   compiler (a reciprocal square root, the row norms, and e-means' centroid
   norms and updates) are computed in double. The k-means initialisation
   enlarges last-bit differences, so before 0.2.6 the same wheel gave results
@@ -404,7 +404,9 @@ per cell, which costs more than any of the products.
   (gcc 10) differed as much from the others (gcc 14). Now, across an Intel
   Xeon Gold 5118 and an AMD EPYC 8224P with both wheels, the embeddings
   differ by at most 7e-7 (relative; seeds 0 and 1, float32 and half), at the
-  same speed. 0.2.6's CPU results differ once from 0.2.5's:
+  same speed; an AVX2-only CPU (AMD EPYC 7502P), which runs the AVX2 kernels
+  instead of the AVX-512 ones, is within 1.2e-6 of them. 0.2.6's CPU results
+  differ once from 0.2.5's:
 
   | input | 0.2.6 against 0.2.5 | another seed |
   |---|---|---|
