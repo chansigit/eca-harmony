@@ -140,7 +140,7 @@ def eharmonize(PCs: np.ndarray,
 
     The embedding differs from brisc's own code's
     (`eca_harmony._brisc.harmonize`) by about as much as a different seed
-    does. Results are repeatable for a given seed and `num_threads`.
+    does. Results are repeatable for a given seed, whatever `num_threads`.
 
     PCs: (num_cells, num_PCs). A float32 or float64 NumPy array with
     contiguous rows (C order, also a view that skips rows) is read where it

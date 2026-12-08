@@ -391,8 +391,9 @@ per cell, which costs more than any of the products.
 
 ## Notes and limitations
 
-- **Repeatability.** The CPU version gives identical results for a given seed
-  and thread count, and slightly different ones for another thread count. Two
+- **Repeatability.** The CPU version gives identical results for a given seed,
+  whatever the number of threads (since 0.2.7; before, another thread count
+  gave results a few float32 ulps apart). Two
   GPU runs with the same seed differ by about 2e-5 to 5e-5 (half) or 1e-7
   (float32).
 - **Nearly the same CPU results on every CPU model and with both wheels

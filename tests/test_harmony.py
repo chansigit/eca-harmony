@@ -146,9 +146,8 @@ def test_fast_repeatable_and_label_dtype_independent():
     assert np.array_equal(a, harmonize_fast(PCs, codes, seed=3, num_threads=4))
     assert np.array_equal(a, harmonize_fast(PCs, codes * 7 - 20, seed=3, num_threads=4))
     assert not np.array_equal(a, harmonize_fast(PCs, batch, seed=4, num_threads=4))
-    # another thread count: same model, sums taken in another order
-    b = harmonize_fast(PCs, batch, seed=3, num_threads=3)
-    assert np.linalg.norm(a - b) / np.linalg.norm(a) < 1e-2
+    # another thread count: the same bits
+    assert np.array_equal(a, harmonize_fast(PCs, batch, seed=3, num_threads=3))
 
 
 def test_fast_many_batches_odd_sizes_and_options():
@@ -370,9 +369,8 @@ def _many_batches(seed=0, n=6000, num_batches=60, n_pcs=20):
 
 @pytest.mark.parametrize('precision', ['float32', 'half'])
 def test_thread_counts_agree(precision):
-    # the per-batch sums are put together differently for every number of
-    # threads (which batches a thread shares with its neighbours); the sums
-    # themselves must not depend on it beyond rounding
+    # the sums are taken per group of chunks, not per thread: every number of
+    # threads gives the same bits, with either k-means
     import eca_harmony.fast as fast
     from eca_harmony import eharmonize
     if precision == 'half' and not fast.half_supported():
@@ -383,8 +381,11 @@ def test_thread_counts_agree(precision):
     scale = np.abs(ref).max()
     for num_threads in (2, 3, 7, 16):
         Z = eharmonize(PCs, batch, num_threads=num_threads, precision=precision)
-        assert np.abs(Z - ref).max() < (2e-3 if precision == 'float32' else 2e-2) * scale, num_threads
-        assert np.array_equal(Z, eharmonize(PCs, batch, num_threads=num_threads, precision=precision))
+        assert np.array_equal(Z, ref), (num_threads, np.abs(Z - ref).max() / scale)
+    ref = eharmonize(PCs, batch, num_threads=1, precision=precision, kmeans_epochs=0)
+    for num_threads in (3, 16):
+        assert np.array_equal(eharmonize(PCs, batch, num_threads=num_threads, precision=precision,
+                                         kmeans_epochs=0), ref), num_threads
 
 
 def test_out_and_in_place():

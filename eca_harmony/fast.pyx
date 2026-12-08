@@ -24,7 +24,8 @@ The CPU implementation behind `eharmonize`: the same Harmony model as brisc
 - The first, penalty-free assignment pass only visits enough blocks to
   estimate the cluster sizes and centroids (each block is a random sample).
 
-Results are repeatable for a given seed and number of threads.
+Results are repeatable for a given seed, whatever the number of threads: the
+sums are taken per group of chunks, and the groups do not depend on it.
 """
 from cython.parallel cimport parallel, prange, threadid
 from libc.stddef cimport ptrdiff_t
@@ -583,14 +584,14 @@ def kmeans(const float[:, ::1] X, float[:, ::1] Y, const int max_iter, const flo
     iterations; returns how many it did.
 
     The assignment step is the product of the main loop (`mm_dot`), on chunks
-    in parallel; the result is repeatable for a given seed and number of
-    threads.
+    in parallel; the result is repeatable for a given seed, whatever the
+    number of threads.
     """
     cdef int M = X.shape[0], d = X.shape[1], K = Y.shape[0], T = num_threads
     cdef int kl = kernel_level()
     cdef int Kp = gk_pad(kl, K) if kl else K
     cdef int CH = 256, nch = <int> ((<long long> M + CH - 1) / CH)
-    cdef int i, j, k, t, u, nt, ch, s, n, a, it = 0, q
+    cdef int i, j, k, t, g, ch, s, n, a, it = 0, q
     cdef float m, v, one = 1
     cdef double tot, old = -1
     cdef float* rb
@@ -602,9 +603,12 @@ def kmeans(const float[:, ::1] X, float[:, ::1] Y, const int max_iter, const flo
     cdef float[:, ::1] Yt = _aligned((d, Kp), zero=True)
     cdef float[::1] cn = np.zeros(K, np.float32)                  # half the squared norms
     cdef float[:, ::1] Rbuf = _aligned((T, CH * Kp), zero=True)
-    cdef float[:, ::1] Csum = np.zeros((T, K * d), np.float32)    # per thread: sums, counts,
-    cdef float[:, ::1] cnt = np.zeros((T, K), np.float32)
-    cdef double[:, ::1] best = np.zeros((T, 8), np.float64)       # ... and the sum of the best scores
+    # per group of chunks (as in run, independent of the number of threads):
+    # sums, counts, and the sum of the best scores
+    cdef int G = min(128, nch)
+    cdef float[:, ::1] Csum = np.zeros((G, K * d), np.float32)
+    cdef float[:, ::1] cnt = np.zeros((G, K), np.float32)
+    cdef double[:, ::1] best = np.zeros((G, 8), np.float64)
     cdef int[::1] pick = np.zeros(K, np.int32)
     with nogil:
         for k in range(K):   # K distinct random rows
@@ -627,51 +631,46 @@ def kmeans(const float[:, ::1] X, float[:, ::1] Y, const int max_iter, const flo
                     Yt[j, k] = Y[k, j]
                 cn[k] = <float> 0.5 * v
             with parallel(num_threads=T):
-                t = threadid()
-                nt = omp_get_num_threads()
-                for u in range(T):
-                    # its own sums, and (thread 0) those of the threads OpenMP did
-                    # not start this time (OMP_DYNAMIC): the sums below add all T
-                    if u == t or (t == 0 and u >= nt):
-                        memset(&Csum[u, 0], 0, <size_t> K * d * sizeof(float))
-                        memset(&cnt[u, 0], 0, <size_t> K * sizeof(float))
-                        best[u, 0] = 0
-                rb = &Rbuf[t, 0]
-                for ch in prange(nch, schedule='static'):
-                    s = ch * CH
-                    n = min(M, s + CH) - s
-                    mm_dot(kl, &X[s, 0], n, d, K, Kp, one, &Y[0, 0], &Yt[0, 0], rb)
-                    for i in range(n):
-                        # the nearest centroid: the largest x.c - |c|^2 / 2
-                        r = rb + <size_t> i * Kp
-                        m = r[0] - cn[0]
-                        a = 0
-                        for j in range(1, K):
-                            v = r[j] - cn[j]
-                            if v > m:
-                                m = v
-                                a = j
-                        best[t, 0] += m
-                        cnt[t, a] += 1
-                        cs = &Csum[t, a * d]
-                        x = &X[s + i, 0]
-                        for j in range(d):
-                            cs[j] = cs[j] + x[j]
+                rb = &Rbuf[threadid(), 0]
+                for g in prange(G, schedule='dynamic'):
+                    memset(&Csum[g, 0], 0, <size_t> K * d * sizeof(float))
+                    memset(&cnt[g, 0], 0, <size_t> K * sizeof(float))
+                    best[g, 0] = 0
+                    for ch in range(g * nch / G, (g + 1) * nch / G):
+                        s = ch * CH
+                        n = min(M, s + CH) - s
+                        mm_dot(kl, &X[s, 0], n, d, K, Kp, one, &Y[0, 0], &Yt[0, 0], rb)
+                        for i in range(n):
+                            # the nearest centroid: the largest x.c - |c|^2 / 2
+                            r = rb + <size_t> i * Kp
+                            m = r[0] - cn[0]
+                            a = 0
+                            for j in range(1, K):
+                                v = r[j] - cn[j]
+                                if v > m:
+                                    m = v
+                                    a = j
+                            best[g, 0] += m
+                            cnt[g, a] += 1
+                            cs = &Csum[g, a * d]
+                            x = &X[s + i, 0]
+                            for j in range(d):
+                                cs[j] = cs[j] + x[j]
             tot = 0
-            for t in range(T):
+            for t in range(G):
                 tot += best[t, 0]
+            for t in range(1, G):   # (group order, along the rows)
+                for k in range(K):
+                    cnt[0, k] += cnt[t, k]
+                for j in range(K * d):
+                    Csum[0, j] += Csum[t, j]
             tot = M - 2 * tot   # sum of squared distances (the rows have unit length)
             for k in range(K):
-                m = 0
-                for t in range(T):
-                    m = m + cnt[t, k]
+                m = cnt[0, k]
                 if m > 0:
                     m = <float> 1 / m
                     for j in range(d):
-                        v = 0
-                        for t in range(T):
-                            v = v + Csum[t, k * d + j]
-                        Y[k, j] = v * m
+                        Y[k, j] = Csum[0, k * d + j] * m
             if old >= 0 and old - tot < tol * old:
                 break
             old = tot
@@ -710,8 +709,8 @@ def emeans(const float[:, ::1] X, float[:, ::1] Y, const double num_epochs,
     it. Returns the batch size.
 
     A batch is assigned in parallel, with the product of the main loop
-    (`mm_dot`); the result is repeatable for a given seed and number of
-    threads. The paper reaches the loss of Lloyd's algorithm at convergence in
+    (`mm_dot`); the result is repeatable for a given seed, whatever the
+    number of threads. The paper reaches the loss of Lloyd's algorithm at convergence in
     a few passes.
     """
     cdef int M = X.shape[0], d = X.shape[1], K = Y.shape[0], T = num_threads
@@ -901,7 +900,12 @@ def run(PCs, const float[:, ::1] P, const unsigned short[:, ::1] Ph,
     cdef ptrdiff_t step = PCs.strides[0]
     cdef bint dbl = PCs.dtype.itemsize == 8
     cdef int nblk = <int> ((<long long> N + bs - 1) / bs), T = num_threads
-    cdef int CH = max(32, min(256, bs / (4 * T)))
+    # A block is cut into at most G groups of (nearly) equal size, of at least
+    # 32 cells, each with its own sums, and a group into chunks of at most CH
+    # cells; none of it depends on the number of threads. (The fewer groups, the
+    # less to add up after a block; the more, the better shared among threads.)
+    cdef int CH = 256
+    cdef int G = max(1, min(64, min(N, bs) / 32))
     # kl: the kernels in use (see mm_dot). With them a thread's chunk of R has
     # its rows padded to Kp floats, so that they start on vector boundaries,
     # and so have the arrays that are added to or from those rows.
@@ -910,7 +914,7 @@ def run(PCs, const float[:, ::1] P, const unsigned short[:, ::1] Ph,
     cdef int asz = d * Kp
     cdef float c = <float> 2 / sigma, cinv = sigma / 2
     cdef int i, j, k, b, q, q2, t, s, e, n, m, s0, e0, nch, nq, ci, it = 0, npass, \
-        conv = 0, final = 0, nonfinite = 0, ch, chs, r0, r1, bb, cur, slot, last, tpass, ndone, u, nt
+        conv = 0, final = 0, nonfinite = 0, ch, chs, gs, r0, r1, bb, cur, slot, last, tpass, ndone, g, ng = 1
     cdef float norm, inv, a, x, ks, es, kms, ens, tot, lam, f, o, ex, cs_k, mx
     cdef double obj = 0, prev = 0, tl = omp_get_wtime(), tn
     cdef float* r
@@ -940,8 +944,8 @@ def run(PCs, const float[:, ::1] P, const unsigned short[:, ::1] Ph,
     cdef float[:, ::1] Lg = _aligned((B, Kp), zero=True)
     cdef float[:, ::1] Ysum = np.zeros((K, d), np.float32)
     cdef float[:, :, ::1] Yblk = np.zeros((nblk, K, d), np.float32)
-    cdef float[:, ::1] Yacc = np.zeros((T, asz), np.float32)   # a thread's sums R^T Z of a block
-    cdef float[:, ::1] Ynew = np.zeros((T, asz), np.float32)   # ... with the corrected Z
+    cdef float[:, ::1] Yacc = np.zeros((G, asz), np.float32)   # a group's sums R^T Z of a block
+    cdef float[:, ::1] Ynew = np.zeros((G, asz), np.float32)   # ... with the corrected Z
     cdef float[:, ::1] Yt = _aligned((d, Kp), zero=True)
     cdef float[:, ::1] Tt = np.zeros((B, asz), np.float32)     # per batch, R^T P
     # (spare batches at the end, at least 8 floats: the AVX2 kernel reads up
@@ -952,7 +956,7 @@ def run(PCs, const float[:, ::1] P, const unsigned short[:, ::1] Ph,
     cdef float[::1] Nb = np.zeros(B, np.float32)
     cdef float[::1] Prb = np.zeros(B, np.float32)
     cdef float[::1] th = np.zeros(B, np.float32)
-    cdef double[:, ::1] acc = np.zeros((T, 8), np.float64)   # per-thread k-means / entropy sums
+    cdef double[:, ::1] acc = np.zeros((G, 8), np.float64)   # per-group k-means / entropy sums
     cdef double[:, ::1] blkobj = np.zeros((nblk, 2), np.float64)
     cdef int[:, ::1] counts = np.zeros((nblk, B), np.int32)
     # a thread's chunk of R (zeroed: the AVX2 kernels read the padding of its
@@ -962,16 +966,16 @@ def run(PCs, const float[:, ::1] P, const unsigned short[:, ::1] Ph,
     cdef float[:, ::1] Z2buf = np.empty((T, CH * d), np.float32)
     cdef float[:, ::1] Pbuf = np.empty((T, CH * d), np.float32)
     # Per-batch sums (counts, and R^T P on the pass that fits the correction).
-    # A block is sorted by batch and a thread's chunks are contiguous, so a
-    # thread meets its batches in order. Every batch but its first and its last
-    # lies wholly inside its cells: the thread adds that batch's sums to the
+    # A block is sorted by batch and a group's chunks are contiguous, so a
+    # group meets its batches in order. Every batch but its first and its last
+    # lies wholly inside its cells: the group adds that batch's sums to the
     # shared arrays itself when it moves on. Its first and last batch may be
-    # shared with its neighbours: those two stay in the thread's slots 0 and 1
-    # and are added, in thread order, after the block. So nothing is added by
+    # shared with its neighbours: those two stay in the group's slots 0 and 1
+    # and are added, in group order, after the block. So nothing is added by
     # two threads at once, and always in the same order.
-    cdef float[:, ::1] Oslot = _aligned((T, 2 * Kp), zero=True)
-    cdef float[:, ::1] Tslot = np.zeros((T, 2 * asz), np.float32)
-    cdef int[:, ::1] st = np.zeros((T, 16), np.int32)   # [t, 0] first, [t, 1] current batch
+    cdef float[:, ::1] Oslot = _aligned((G, 2 * Kp), zero=True)
+    cdef float[:, ::1] Tslot = np.zeros((G, 2 * asz), np.float32)
+    cdef int[:, ::1] st = np.zeros((G, 16), np.int32)   # [g, 0] first, [g, 1] current batch
 
     with nogil:
         # ---- batch sizes
@@ -1016,14 +1020,13 @@ def run(PCs, const float[:, ::1] P, const unsigned short[:, ::1] Ph,
                 for q in range(nq):
                     s0 = q * bs
                     e0 = min(N, s0 + bs)
-                    # the block in chunks of at most CH cells, all of one size but
-                    # the last, and as many for every thread as the block allows
-                    # (151 chunks of 256 cells for 10 threads: one thread takes
-                    # 16, and the other nine wait for it)
-                    nch = (e0 - s0 + CH - 1) / CH   # (a block: far below 2**31)
-                    nch = (nch + T - 1) / T * T
-                    chs = (e0 - s0 + nch - 1) / nch
-                    nch = (e0 - s0 + chs - 1) / chs
+                    # the block in ng groups of gs cells (the last one shorter), a
+                    # group in nch chunks of chs cells (its last one shorter)
+                    ng = max(1, min(G, (e0 - s0) / 32))
+                    gs = (e0 - s0 + ng - 1) / ng   # (a block: far below 2**31)
+                    ng = (e0 - s0 + gs - 1) / gs
+                    nch = (gs + CH - 1) / CH
+                    chs = (gs + nch - 1) / nch
                     if it > 0:
                         # log diversity penalty for this block, from the counts
                         # without the block's own cells
@@ -1040,160 +1043,161 @@ def run(PCs, const float[:, ::1] P, const unsigned short[:, ::1] Ph,
                     tn = omp_get_wtime(); tm[1] += tn - tl; tl = tn
                     with parallel(num_threads=T):
                         t = threadid()
-                        nt = omp_get_num_threads()
-                        for u in range(T):
-                            # its own sums, and (thread 0) those of the threads OpenMP did
-                            # not start this time (OMP_DYNAMIC): the folds below read all T
-                            if u == t or (t == 0 and u >= nt):
-                                memset(&Yacc[u, 0], 0, <size_t> asz * sizeof(float))
-                                if last:
-                                    memset(&Ynew[u, 0], 0, <size_t> asz * sizeof(float))
-                                memset(&Oslot[u, 0], 0, <size_t> 2 * Kp * sizeof(float))
-                                if tpass:
-                                    memset(&Tslot[u, 0], 0, <size_t> 2 * asz * sizeof(float))
-                                acc[u, 0] = 0
-                                acc[u, 1] = 0
-                                st[u, 0] = -1
-                                st[u, 1] = -1
                         rb = &Rbuf[t, 0]
                         zb = &Zbuf[t, 0]
                         z2 = &Z2buf[t, 0]
                         pb = &Pbuf[t, 0]
-                        for ch in prange(nch, schedule='static'):
-                            s = s0 + ch * chs
-                            e = min(e0, s + chs)
-                            n = e - s
-                            if h16:
-                                half_to_float(zb, &Zh[s, 0], <size_t> n * d)
-                                zp = zb
-                            else:
-                                zp = &Z[s, 0]
-                            # the chunk of R: (2 / sigma) Z Y^T, then, batch by
-                            # batch, in place to the soft assignments
-                            mm_dot(kl, zp, n, d, K, Kp, c, &Y[0, 0], &Yt[0, 0], rb)
-                            if tpass and h16:
-                                half_to_float(pb, &Ph[s, 0], <size_t> n * d)
-                            kms = 0
-                            ens = 0
-                            r0 = s
-                            while r0 < e:
-                                bb = lab[r0]
-                                r1 = r0 + 1
-                                while r1 < e and lab[r1] == bb:
-                                    r1 = r1 + 1
-                                m = r1 - r0
-                                if st[t, 0] < 0:
-                                    st[t, 0] = bb
-                                    st[t, 1] = bb
-                                elif bb != st[t, 1]:
-                                    cur = st[t, 1]
-                                    if cur != st[t, 0]:
-                                        # all of batch `cur` in this block was this
-                                        # thread's: its sums are complete
-                                        op = &Oslot[t, Kp]
-                                        for j in range(Kp):
-                                            Ocur[cur, j] += op[j]
-                                            op[j] = 0
-                                        if tpass:
-                                            tp = &Tslot[t, asz]
-                                            for j in range(asz):
-                                                Tt[cur, j] += tp[j]
-                                                tp[j] = 0
-                                    st[t, 1] = bb
-                                slot = 0 if bb == st[t, 0] else 1
-                                op = &Oslot[t, slot * Kp]
-                                rr = rb + <size_t> (r0 - s) * Kp
-                                if kl:
-                                    gk_softmax(kl, rr, Kp, m, K, &Lg[bb, 0], op, c, &acc[t, 0])
-                                else:
-                                    l = &Lg[bb, 0]
-                                    for i in range(m):
-                                        r = rr + <size_t> i * Kp
-                                        # exponents relative to the cell's largest one
-                                        # (not to 2 / sigma): the largest term is exp(0),
-                                        # so a row cannot underflow to all zeros when
-                                        # sigma is small; the objective terms are the same
-                                        mx = r[0] + l[0]
-                                        for j in range(1, K):
-                                            mx = max(mx, r[j] + l[j])
-                                        norm = 0
-                                        ks = 0
-                                        es = 0
-                                        for j in range(K):
-                                            a = r[j] - mx + l[j]
-                                            x = exp(a)
-                                            norm = norm + x
-                                            ks = ks + x * (c - r[j])
-                                            es = es + x * a
-                                            r[j] = x
-                                        inv = <float> 1 / norm
-                                        kms = kms + ks * inv * cinv
-                                        ens = ens + es * inv - log(norm)
-                                        for j in range(K):
-                                            r[j] = r[j] * inv
-                                        for j in range(K):
-                                            op[j] = op[j] + r[j]
-                                if tpass:
-                                    if h16:
-                                        pp = pb + <size_t> (r0 - s) * d
-                                    else:
-                                        pp = &P[r0, 0]
-                                    mm_sum(kl, pp, rr, m, d, K, Kp, &Tslot[t, slot * asz])
-                                r0 = r1
-                            acc[t, 0] += kms
-                            acc[t, 1] += ens
-                            mm_sum(kl, zp, rb, n, d, K, Kp, &Yacc[t, 0])
+                        # A group: a fixed run of chunks, summed into its own slots
+                        # in order. Groups, unlike threads, do not depend on the
+                        # number of threads, nor do the sums.
+                        for g in prange(ng, schedule='dynamic'):
+                            memset(&Yacc[g, 0], 0, <size_t> asz * sizeof(float))
                             if last:
-                                # ---- the correction of this chunk: Z = P - R W[batch],
-                                # from the caller's own rows if this is the result
-                                if not h16:
-                                    memcpy(z2, &P[s, 0], <size_t> n * d * sizeof(float))
-                                elif final:
-                                    for i in range(s, e):
-                                        if i + 8 < e:
-                                            prefetch_row(base, step, dbl, order[i + 8], d)
-                                        fetch_row(base, step, dbl, order[i], d, z2 + <size_t> (i - s) * d)
+                                memset(&Ynew[g, 0], 0, <size_t> asz * sizeof(float))
+                            memset(&Oslot[g, 0], 0, <size_t> 2 * Kp * sizeof(float))
+                            if tpass:
+                                memset(&Tslot[g, 0], 0, <size_t> 2 * asz * sizeof(float))
+                            acc[g, 0] = 0
+                            acc[g, 1] = 0
+                            st[g, 0] = -1
+                            st[g, 1] = -1
+                            for ch in range(nch):
+                                s = s0 + g * gs + ch * chs
+                                e = min(min(e0, s0 + (g + 1) * gs), s + chs)
+                                if s >= e:
+                                    break
+                                n = e - s
+                                if h16:
+                                    half_to_float(zb, &Zh[s, 0], <size_t> n * d)
+                                    zp = zb
                                 else:
-                                    half_to_float(z2, &Ph[s, 0], <size_t> n * d)
+                                    zp = &Z[s, 0]
+                                # the chunk of R: (2 / sigma) Z Y^T, then, batch by
+                                # batch, in place to the soft assignments
+                                mm_dot(kl, zp, n, d, K, Kp, c, &Y[0, 0], &Yt[0, 0], rb)
+                                if tpass and h16:
+                                    half_to_float(pb, &Ph[s, 0], <size_t> n * d)
+                                kms = 0
+                                ens = 0
                                 r0 = s
                                 while r0 < e:
                                     bb = lab[r0]
                                     r1 = r0 + 1
                                     while r1 < e and lab[r1] == bb:
                                         r1 = r1 + 1
-                                    mm_apply(kl, z2 + <size_t> (r0 - s) * d, rb + <size_t> (r0 - s) * Kp,
-                                             r1 - r0, d, K, Kp, &W[bb, 0, 0])
-                                    r0 = r1
-                                if final:
-                                    for i in range(s, e):
-                                        memcpy(&out[order[i], 0], z2 + <size_t> (i - s) * d,
-                                               <size_t> d * sizeof(float))
-                                else:
-                                    # normalised, it is the next iteration's Z; its
-                                    # sums R^T Z start that iteration's clustering
-                                    for i in range(n):
-                                        r = z2 + <size_t> i * d
-                                        norm = 0
-                                        for j in range(d):
-                                            norm = norm + r[j] * r[j]
-                                        norm = inv_norm(norm)
-                                        for j in range(d):
-                                            r[j] = r[j] * norm
-                                    if h16:
-                                        # (summed as stored)
-                                        float_to_half(&Zh[s, 0], z2, <size_t> n * d)
-                                        half_to_float(z2, &Zh[s, 0], <size_t> n * d)
-                                    mm_sum(kl, z2, rb, n, d, K, Kp, &Ynew[t, 0])
-                                    if h16:
-                                        pass
-                                    elif stream:
-                                        stream_copy(&Z[s, 0], z2, <size_t> n * d)
+                                    m = r1 - r0
+                                    if st[g, 0] < 0:
+                                        st[g, 0] = bb
+                                        st[g, 1] = bb
+                                    elif bb != st[g, 1]:
+                                        cur = st[g, 1]
+                                        if cur != st[g, 0]:
+                                            # all of batch `cur` in this block was this
+                                            # group's: its sums are complete
+                                            op = &Oslot[g, Kp]
+                                            for j in range(Kp):
+                                                Ocur[cur, j] += op[j]
+                                                op[j] = 0
+                                            if tpass:
+                                                tp = &Tslot[g, asz]
+                                                for j in range(asz):
+                                                    Tt[cur, j] += tp[j]
+                                                    tp[j] = 0
+                                        st[g, 1] = bb
+                                    slot = 0 if bb == st[g, 0] else 1
+                                    op = &Oslot[g, slot * Kp]
+                                    rr = rb + <size_t> (r0 - s) * Kp
+                                    if kl:
+                                        gk_softmax(kl, rr, Kp, m, K, &Lg[bb, 0], op, c, &acc[g, 0])
                                     else:
-                                        memcpy(&Z[s, 0], z2, <size_t> n * d * sizeof(float))
-                        # ---- fold the block into O (the threads' first and last
+                                        l = &Lg[bb, 0]
+                                        for i in range(m):
+                                            r = rr + <size_t> i * Kp
+                                            # exponents relative to the cell's largest one
+                                            # (not to 2 / sigma): the largest term is exp(0),
+                                            # so a row cannot underflow to all zeros when
+                                            # sigma is small; the objective terms are the same
+                                            mx = r[0] + l[0]
+                                            for j in range(1, K):
+                                                mx = max(mx, r[j] + l[j])
+                                            norm = 0
+                                            ks = 0
+                                            es = 0
+                                            for j in range(K):
+                                                a = r[j] - mx + l[j]
+                                                x = exp(a)
+                                                norm = norm + x
+                                                ks = ks + x * (c - r[j])
+                                                es = es + x * a
+                                                r[j] = x
+                                            inv = <float> 1 / norm
+                                            kms = kms + ks * inv * cinv
+                                            ens = ens + es * inv - log(norm)
+                                            for j in range(K):
+                                                r[j] = r[j] * inv
+                                            for j in range(K):
+                                                op[j] = op[j] + r[j]
+                                    if tpass:
+                                        if h16:
+                                            pp = pb + <size_t> (r0 - s) * d
+                                        else:
+                                            pp = &P[r0, 0]
+                                        mm_sum(kl, pp, rr, m, d, K, Kp, &Tslot[g, slot * asz])
+                                    r0 = r1
+                                acc[g, 0] += kms
+                                acc[g, 1] += ens
+                                mm_sum(kl, zp, rb, n, d, K, Kp, &Yacc[g, 0])
+                                if last:
+                                    # ---- the correction of this chunk: Z = P - R W[batch],
+                                    # from the caller's own rows if this is the result
+                                    if not h16:
+                                        memcpy(z2, &P[s, 0], <size_t> n * d * sizeof(float))
+                                    elif final:
+                                        for i in range(s, e):
+                                            if i + 8 < e:
+                                                prefetch_row(base, step, dbl, order[i + 8], d)
+                                            fetch_row(base, step, dbl, order[i], d, z2 + <size_t> (i - s) * d)
+                                    else:
+                                        half_to_float(z2, &Ph[s, 0], <size_t> n * d)
+                                    r0 = s
+                                    while r0 < e:
+                                        bb = lab[r0]
+                                        r1 = r0 + 1
+                                        while r1 < e and lab[r1] == bb:
+                                            r1 = r1 + 1
+                                        mm_apply(kl, z2 + <size_t> (r0 - s) * d, rb + <size_t> (r0 - s) * Kp,
+                                                 r1 - r0, d, K, Kp, &W[bb, 0, 0])
+                                        r0 = r1
+                                    if final:
+                                        for i in range(s, e):
+                                            memcpy(&out[order[i], 0], z2 + <size_t> (i - s) * d,
+                                                   <size_t> d * sizeof(float))
+                                    else:
+                                        # normalised, it is the next iteration's Z; its
+                                        # sums R^T Z start that iteration's clustering
+                                        for i in range(n):
+                                            r = z2 + <size_t> i * d
+                                            norm = 0
+                                            for j in range(d):
+                                                norm = norm + r[j] * r[j]
+                                            norm = inv_norm(norm)
+                                            for j in range(d):
+                                                r[j] = r[j] * norm
+                                        if h16:
+                                            # (summed as stored)
+                                            float_to_half(&Zh[s, 0], z2, <size_t> n * d)
+                                            half_to_float(z2, &Zh[s, 0], <size_t> n * d)
+                                        mm_sum(kl, z2, rb, n, d, K, Kp, &Ynew[g, 0])
+                                        if h16:
+                                            pass
+                                        elif stream:
+                                            stream_copy(&Z[s, 0], z2, <size_t> n * d)
+                                        else:
+                                            memcpy(&Z[s, 0], z2, <size_t> n * d * sizeof(float))
+                        # ---- fold the block into O (the groups' first and last
                         # batches first), Ysum and Y
                         for b in prange(B, schedule='static'):
-                            for i in range(T):
+                            for i in range(ng):
                                 if st[i, 0] == b:
                                     slot = 0
                                 elif st[i, 1] == b:
@@ -1208,13 +1212,19 @@ def run(PCs, const float[:, ::1] P, const unsigned short[:, ::1] Ph,
                             for k in range(K):
                                 O[b, k] += Ocur[b, k] - Oblk[q, b, k]
                                 Oblk[q, b, k] = Ocur[b, k]
+                        # the groups' sums R^T Z, added up into group 0's in group
+                        # order, along the rows (contiguous; in parallel over the PCs)
+                        for j in prange(d, schedule='static'):
+                            for i in range(1, ng):
+                                for k in range(K):
+                                    Yacc[0, j * Kp + k] += Yacc[i, j * Kp + k]
+                                if last and not final:
+                                    for k in range(K):
+                                        Ynew[0, j * Kp + k] += Ynew[i, j * Kp + k]
                         for k in prange(K, schedule='static'):
                             norm = 0
                             for j in range(d):
-                                tot = 0
-                                for i in range(T):
-                                    tot = tot + Yacc[i, j * Kp + k]
-                                tot = Ysum[k, j] + tot - Yblk[q, k, j]
+                                tot = Ysum[k, j] + Yacc[0, j * Kp + k] - Yblk[q, k, j]
                                 Yblk[q, k, j] += tot - Ysum[k, j]
                                 Ysum[k, j] = tot
                                 norm = norm + tot * tot
@@ -1226,13 +1236,10 @@ def run(PCs, const float[:, ::1] P, const unsigned short[:, ::1] Ph,
                             if last and not final:
                                 # from here on the block stands for its corrected cells
                                 for j in range(d):
-                                    tot = 0
-                                    for i in range(T):
-                                        tot = tot + Ynew[i, j * Kp + k]
-                                    Yblk[q, k, j] = tot
+                                    Yblk[q, k, j] = Ynew[0, j * Kp + k]
                     blkobj[q, 0] = 0
                     blkobj[q, 1] = 0
-                    for t in range(T):
+                    for t in range(ng):
                         blkobj[q, 0] += acc[t, 0]
                         blkobj[q, 1] += acc[t, 1]
                     tn = omp_get_wtime(); tm[2] += tn - tl; tl = tn
