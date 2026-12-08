@@ -409,7 +409,7 @@ per cell, which costs more than any of the products.
   up to 1e-2 apart on an Intel and an AMD CPU, and the glibc 2.17 wheels
   (gcc 10) differed as much from the others (gcc 14). Now, across an Intel
   Xeon Gold 5118 and an AMD EPYC 8224P with both wheels, the embeddings
-  differ by at most 7e-7 (relative; seeds 0 and 1, float32 and half), at the
+  differ by at most 8e-7 (relative; seeds 0 and 1, float32 and half), at the
   same speed; an AVX2-only CPU (AMD EPYC 7502P), which runs the AVX2 kernels
   instead of the AVX-512 ones, is within 1.2e-6 of them. 0.2.6's CPU results
   differ once from 0.2.5's:
