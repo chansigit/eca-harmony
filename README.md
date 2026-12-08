@@ -392,10 +392,15 @@ per cell, which costs more than any of the products.
 ## Notes and limitations
 
 - **Repeatability.** The CPU version gives identical results for a given seed,
-  whatever the number of threads (since 0.2.7; before, another thread count
-  gave results a few float32 ulps apart). Two
-  GPU runs with the same seed differ by about 2e-5 to 5e-5 (half) or 1e-7
-  (float32).
+  whatever the number of threads (since 0.2.7). Each block of cells is cut
+  into at most 64 groups of equal size that do not depend on the number of
+  threads; each group's sums are taken in order and the groups' sums are added
+  in order. Before 0.2.7 the sums were taken per thread, and another number of
+  threads gave results a few float32 ulps apart. This costs 0-9% of the time
+  at 439,891 cells (4 to 16 threads) and 15-27% at 50,000 cells (0.01-0.02 s).
+  0.2.7's CPU results differ from 0.2.6's by 9e-8 to 2.3e-6 (relative; another
+  seed: 2e-2 to 5e-2). Two GPU runs with the same seed differ by about 2e-5 to
+  5e-5 (half) or 1e-7 (float32).
 - **Nearly the same CPU results on every CPU model and with both wheels
   (since 0.2.6).** The steps whose rounding used to depend on the CPU model or the
   compiler (a reciprocal square root, the row norms, and e-means' centroid
