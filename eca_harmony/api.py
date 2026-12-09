@@ -1,7 +1,7 @@
 """
 NumPy interfaces to the two CPU implementations.
 
-`eharmonize` is the public one (kernel: fast.pyx). `brisc_harmonize` is brisc's
+`eharmonize` is the public one (kernel: core.cpp, through fast.pyx). `brisc_harmonize` is brisc's
 own implementation (kernel: brisc_kernel.pyx) with the argument handling of
 `brisc.SingleCell.harmonize()`; it is kept as the reference for benchmarks and
 tests and is reachable as `eca_harmony._brisc.harmonize`.
@@ -71,7 +71,7 @@ def _single_threaded_blas(num_threads: int):
 
 @contextlib.contextmanager
 def _pinned(num_threads: int):
-    # the team pinned for the iterations, when it has one thread per CPU (fast.pyx, eh_pin)
+    # the team pinned for the iterations, when it has one thread per CPU (core.cpp, eh_pin)
     handle = _fast.pin_threads(num_threads)
     try:
         yield
@@ -129,7 +129,7 @@ def eharmonize(PCs: np.ndarray,
                num_threads: int | None = -1):
     """
     Harmony (the Harmony2 model, as in brisc) on a matrix of PCs, in an
-    implementation laid out like the GPU version (see `fast.pyx`): the cells
+    implementation laid out like the GPU version (see `core.cpp`): the cells
     are physically reordered once into random blocks sorted by batch, so that
     every pass reads memory sequentially, and the cells x clusters soft
     assignments are never stored. Arguments and defaults match
@@ -322,7 +322,7 @@ def eharmonize(PCs: np.ndarray,
         iterations, converged, finite = _fast.run(
             PCs, P, Ph, Z, Zh, half, order, lab, Y, out, num_batches,
             block_size, max_iterations, max_clustering_iterations,
-            # (an infinite tolerance as a finite one: fast.pyx is built with
+            # (an infinite tolerance as a finite one: core.cpp is built with
             # -ffast-math, which assumes no infinities)
             min(tolerance, 3e38), theta, tau, alpha, sigma, first_blocks,
             num_threads, bool(verbose), timings)

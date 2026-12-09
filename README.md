@@ -148,6 +148,33 @@ eharmonize_gpu(X, batch_labels, out=X)      # corrected in place on the GPU: lea
 - The arrays need not be on the current device, and the current device is the
   same after the call.
 
+### C entry (without Python)
+
+For services that are not written in Python, the CPU implementation is also a
+plain C library, `libeca_harmony.so`, with one header (`eca_harmony/eca_harmony.h`):
+
+```bash
+bash build_capi.sh            # -> build/capi/libeca_harmony.so and eca_harmony.h
+```
+
+```c
+eca_harmony_params p;
+eca_harmony_defaults(&p);                    // the defaults of eharmonize
+int32_t info[4];                             // iterations, converged, k-means iterations, float16 used
+char err[256];
+if (eca_harmony_run(X, n, d, batch, num_batches, &p, threads, out, info, err, sizeof err)) puts(err);
+```
+
+- `batch` holds codes 0..B-1 (`eharmonize` numbers its labels in sorted
+  order). The parameters are those of `eharmonize`.
+- It is the same code as the Python function (`core.cpp`; `fast.pyx` only
+  unpacks its arguments and calls it), so for the same input, built by the
+  same compiler for the same `-march`, both give the same bits
+  (`tests/test_capi.py`).
+- It needs x86-64 Linux with AVX2, FMA and F16C (`eca_harmony_init()` says if
+  the CPU will do) and OpenMP's runtime; no Python, no BLAS. Built from a
+  checkout of this repository.
+
 ### Main parameters
 
 Both functions take the same parameters with the same defaults.
@@ -461,6 +488,10 @@ per cell, which costs more than any of the products.
 pip install pytest harmonypy
 pytest tests
 ```
+
+`tests/test_capi.py` (the C entry against `eharmonize`, bit for bit) runs when
+`build/capi/libeca_harmony.so` is there: `bash build_capi.sh`, with the Python
+extension built for the same target (`ECA_HARMONY_MARCH=-march=x86-64-v3 pip install -e .`).
 
 The GPU tests are skipped when the GPU library is not built or there is no
 GPU. The tests with CuPy or PyTorch arrays run when those packages are

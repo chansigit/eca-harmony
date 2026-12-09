@@ -2,6 +2,8 @@
 build/
 *.so
 *.cpp
+!eca_harmony/core.cpp
+!eca_harmony/capi.cpp
 *.egg-info/
 __pycache__/
 gpu/libharmony_gpu.so

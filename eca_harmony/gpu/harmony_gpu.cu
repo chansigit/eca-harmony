@@ -784,7 +784,7 @@ __global__ void k_cupd(float* Csum, float* cnt, float* C, float* cn, int K, int 
 // ---- cell orders
 // key[i] = 32 random bits for cell i (sorting by them gives a random permutation)
 // ---- e-means (Bessa et al. 2026, arXiv:2611.09501, Algorithm 1; see emeans()
-// in fast.pyx for the CPU version of the same): mini-batch k-means in which
+// in core.cpp for the CPU version of the same): mini-batch k-means in which
 // every centroid is a moving average of the cells assigned to it.
 
 __device__ inline unsigned long long mix64(unsigned long long z) {

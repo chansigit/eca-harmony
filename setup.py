@@ -33,17 +33,19 @@ march = os.environ.get('ECA_HARMONY_MARCH', os.environ.get(
 if march:
     compile_args.append(march)
 
-# fast.pyx: let the compiler use 512-bit vectors (16 exp() per call) where the
+# fast (core.cpp): let the compiler use 512-bit vectors (16 exp() per call) where the
 # target has AVX-512; without it the flag changes nothing. x86 gcc/clang only.
 import platform
 wide = ['-mprefer-vector-width=512'] if not windows and not mac and \
     platform.machine() in ('x86_64', 'AMD64') else []
 
 extensions = [
-    Extension(f'eca_harmony.{name}', [f'eca_harmony/{name}.pyx'],
+    # (fast: the algorithm is core.cpp, which the C entry is built from too, see build_capi.sh)
+    Extension(f'eca_harmony.{name}', [f'eca_harmony/{name}.pyx'] +
+              (['eca_harmony/core.cpp'] if name == 'fast' else []),
               include_dirs=[np.get_include(), 'eca_harmony'],
               depends=['eca_harmony/gemm_kernels.h', 'eca_harmony/gemm_isa.inc',
-                       'eca_harmony/gemm_tile.inc'],
+                       'eca_harmony/gemm_tile.inc', 'eca_harmony/core.h'],
               define_macros=[('NPY_NO_DEPRECATED_API',
                               'NPY_1_17_API_VERSION')],
               extra_compile_args=compile_args + (wide if name == 'fast' else []),
