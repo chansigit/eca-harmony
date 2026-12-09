@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "eca-harmony"
-version = "0.2.7"
+version = "0.2.8"
 description = "Fast Harmony batch correction on CPU and GPU, built for the ECA project"
 readme = "README.md"
 requires-python = ">=3.9"
