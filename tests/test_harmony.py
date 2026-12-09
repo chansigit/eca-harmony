@@ -660,6 +660,7 @@ def test_verbose_error_stops_the_run(monkeypatch):
     # an exception where the objective is printed (a KeyboardInterrupt, a
     # closed pipe) stops the iterations and is raised by the call
     import sys
+    from eca_harmony import eharmonize
 
     class Broken:
         def write(self, text):
