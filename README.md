@@ -151,9 +151,12 @@ eharmonize_gpu(X, batch_labels, out=X)      # corrected in place on the GPU: lea
 ### C entry (without Python)
 
 For services that are not written in Python, the CPU implementation is also a
-plain C library, `libeca_harmony.so`, with one header (`eca_harmony/eca_harmony.h`):
+plain C library, `libeca_harmony.so`, with one header (`eca_harmony.h`). The
+wheels carry both next to the Python module (since 0.2.8); from a checkout,
+`build_capi.sh` builds them:
 
 ```bash
+python -c "import eca_harmony, os; print(os.path.dirname(eca_harmony.__file__))"   # the wheel's copy is here
 bash build_capi.sh            # -> build/capi/libeca_harmony.so and eca_harmony.h
 ```
 
@@ -171,9 +174,14 @@ if (eca_harmony_run(X, n, d, batch, num_batches, &p, threads, out, info, err, si
   unpacks its arguments and calls it), so for the same input, built by the
   same compiler for the same `-march`, both give the same bits
   (`tests/test_capi.py`).
-- It needs x86-64 Linux with AVX2, FMA and F16C (`eca_harmony_init()` says if
-  the CPU will do) and OpenMP's runtime; no Python, no BLAS. Built from a
-  checkout of this repository.
+- It needs Linux on an x86-64-v3 CPU (AVX2, FMA, F16C, BMI2, LZCNT, MOVBE;
+  `eca_harmony_init()` says if the CPU will do) and OpenMP's runtime; no
+  Python, no BLAS. The wheel's copy takes OpenMP's runtime from
+  `eca_harmony.libs/` beside the package, so keep the two directories together
+  when copying it elsewhere.
+- It always runs the kernels written for the CPU (see
+  [CPU kernels](#cpu-kernels)). Where `eharmonize` runs the BLAS instead (the glibc
+  2.17 wheels on CentOS 7), the two differ in the last digits.
 
 ### Main parameters
 
@@ -370,7 +378,10 @@ per cell, which costs more than any of the products.
 - The choice is made at run time: one build takes the AVX-512 kernels where
   the CPU has them and the AVX2 ones elsewhere.
 - Other machines, and CPUs without AVX2 (with a build from source), use the
-  BLAS that SciPy ships.
+  BLAS that SciPy ships. So do the glibc 2.17 wheels on a system whose libgcc
+  is older than FMA (CentOS 7's 4.8.5): their extension asks it what the CPU
+  has. `eca_harmony.fast.kernel_level()` says what is used (2: AVX-512, 1:
+  AVX2, 0: the BLAS).
 - `ECA_HARMONY_KERNELS=blas` (or `avx2`) overrides the choice.
 
 ### Initialisation and labels
@@ -426,7 +437,8 @@ per cell, which costs more than any of the products.
   threads gave results a few float32 ulps apart. This costs 0-9% of the time
   at 439,891 cells (4 to 16 threads) and 15-27% at 50,000 cells (0.01-0.02 s).
   0.2.7's CPU results differ from 0.2.6's by 9e-8 to 2.3e-6 (relative; another
-  seed: 2e-2 to 5e-2). Two GPU runs with the same seed differ by about 2e-5 to
+  seed: 2e-2 to 5e-2); 0.2.8's are 0.2.7's, bit for bit (either set of wheels,
+  on the same CPU). Two GPU runs with the same seed differ by about 2e-5 to
   5e-5 (half) or 1e-7 (float32).
 - **Nearly the same CPU results on every CPU model and with both wheels
   (since 0.2.6).** The steps whose rounding used to depend on the CPU model or the
@@ -434,7 +446,11 @@ per cell, which costs more than any of the products.
   norms and updates) are computed in double. The k-means initialisation
   enlarges last-bit differences, so before 0.2.6 the same wheel gave results
   up to 1e-2 apart on an Intel and an AMD CPU, and the glibc 2.17 wheels
-  (gcc 10) differed as much from the others (gcc 14). Now, across an Intel
+  (gcc 10) differed as much from the others (gcc 14). (One difference between
+  the two sets is kept on purpose: gcc 10 fused the multiplication into the
+  addition in a centroid's sum of squares, and the glibc 2.17 wheels are still
+  built that way, `ECA_HARMONY_FUSED_SUMS=1`, so that their results do not
+  change.) Now, across an Intel
   Xeon Gold 5118 and an AMD EPYC 8224P with both wheels, the embeddings
   differ by at most 8e-7 (relative; seeds 0 and 1, float32 and half), at the
   same speed; an AVX2-only CPU (AMD EPYC 7502P), which runs the AVX2 kernels

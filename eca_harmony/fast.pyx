@@ -40,7 +40,7 @@ cdef extern from "core.h" nogil:
     int eh_run(int kl, const char* base, ptrdiff_t step, int dbl, const float* P, const unsigned short* Ph, float* Z,
                unsigned short* Zh, int h16, const int* order, const int* lab, float* Y, float* out, int N, int d,
                int K, int B, int bs, int max_iter, int n_clust, float tol, float theta, float tau, float alpha,
-               float sigma, int first_blocks, int num_threads, void (*report)(int, double) noexcept nogil,
+               float sigma, int first_blocks, int num_threads, int (*report)(int, double) except -1 nogil,
                double* tm, int* iterations, int* converged)
     double EH_EMEANS_BATCH
 
@@ -324,8 +324,14 @@ def emeans(const float[:, ::1] X, float[:, ::1] Y, const double num_epochs,
     return B
 
 
-cdef void report_objective(int iteration, double objective) noexcept with gil:
+cdef int report_objective(int iteration, double objective) except -1 with gil:
+    # (an exception here, a KeyboardInterrupt for one, stops eh_run, and run() raises it)
     print(f'iteration {iteration}: objective = {objective:.2f}')
+    return 0
+
+
+cdef int raise_pending() except -1:
+    return -1
 
 
 def run(PCs, const float[:, ::1] P, const unsigned short[:, ::1] Ph,
@@ -349,7 +355,7 @@ def run(PCs, const float[:, ::1] P, const unsigned short[:, ::1] Ph,
     cdef const char* base = <const char*> <size_t> PCs.ctypes.data
     cdef ptrdiff_t step = PCs.strides[0]
     cdef bint dbl = PCs.dtype.itemsize == 8
-    cdef void (*report)(int, double) noexcept nogil
+    cdef int (*report)(int, double) except -1 nogil
     report = NULL
     if verbose:
         report = report_objective
@@ -361,4 +367,6 @@ def run(PCs, const float[:, ::1] P, const unsigned short[:, ::1] Ph,
                         first_blocks, num_threads, report, &tm[0], &iterations, &converged)
     if status < 0:
         raise MemoryError()
+    if status == 2:
+        raise_pending()   # what report_objective raised
     return iterations, bool(converged), status == 0

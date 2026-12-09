@@ -254,6 +254,11 @@ def eharmonize(PCs: np.ndarray,
         num_threads = 64
     block_size = max(1, min(num_cells,
                             int(np.ceil(num_cells * block_proportion))))
+    if num_cells + block_size > 2**31 - 1:
+        # (the kernels count cells past a block's start in a C int)
+        raise ValueError(
+            f'too many cells for block_proportion={block_proportion}: cells '
+            f'plus cells per block must be below 2**31')
     if kmeans_sample is None:
         kmeans_sample = 500 * num_clusters
     kmeans_sample = _check_int(kmeans_sample, 'kmeans_sample', 0, None)

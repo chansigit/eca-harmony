@@ -45,12 +45,13 @@ int eh_emeans(int kl, const float* X, int M, int d, float* Y, int K, double num_
               unsigned long long seed, int num_threads);
 
 // Harmony on the arrays from eh_prepare, Y holding the initial centroids: the corrected PCs go to out (N x d, original
-// order). report (optional) is called with the objective of every iteration; tm: 5 timings, added to. Returns 0, or 1
-// if the objective became NaN or infinite (out is then not valid).
+// order). report (optional) is called with the objective of every iteration, and stops the run by returning nonzero;
+// tm: 5 timings, added to. Returns 0, 1 if the objective became NaN or infinite, or 2 if report stopped the run (out is
+// then not valid).
 int eh_run(int kl, const char* base, ptrdiff_t step, int dbl, const float* P, const uint16_t* Ph, float* Z,
            uint16_t* Zh, int h16, const int* order, const int* lab, float* Y, float* out, int N, int d, int K, int B,
            int bs, int max_iter, int n_clust, float tol, float theta, float tau, float alpha, float sigma,
-           int first_blocks, int num_threads, void (*report)(int iteration, double objective), double* tm,
+           int first_blocks, int num_threads, int (*report)(int iteration, double objective), double* tm,
            int* iterations, int* converged);
 
 #endif

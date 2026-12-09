@@ -32,12 +32,22 @@ API const char* eca_harmony_version(void) { return ECA_HARMONY_VERSION; }
 
 API const char* eca_harmony_init(void) {
 #if defined(__x86_64__) && defined(__linux__)
-    unsigned a, b, c, d;       // (F16C from CPUID itself: gcc 10's __builtin_cpu_supports does not know the name)
+    // What code built for x86-64-v3 (build_capi.sh's default) may use. AVX2 and FMA from the compiler's runtime, which
+    // also asks whether the operating system saves the registers; the rest from CPUID itself (gcc 10's
+    // __builtin_cpu_supports does not know "f16c").
+    unsigned a, b, c, d;
     __builtin_cpu_init();
-    if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __get_cpuid(1, &a, &b, &c, &d) && (c & bit_F16C))
-        return NULL;
+    if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) {
+        __cpuid(1, a, b, c, d);
+        const bool f16c_movbe = (c & bit_F16C) && (c & bit_MOVBE);
+        __cpuid_count(7, 0, a, b, c, d);
+        const bool bmi = (b & bit_BMI) && (b & bit_BMI2);
+        if (f16c_movbe && bmi && __get_cpuid(0x80000001, &a, &b, &c, &d) && (c & bit_ABM))   // (ABM: LZCNT)
+            return NULL;
+    }
 #endif
-    return "eca-harmony's C entry needs Linux on an x86-64 CPU with AVX2, FMA and F16C";
+    return "eca-harmony's C entry needs Linux on an x86-64 CPU with AVX2, FMA, F16C, BMI, BMI2, LZCNT and MOVBE "
+           "(x86-64-v3)";
 }
 
 API void eca_harmony_defaults(eca_harmony_params* p) {
@@ -104,6 +114,10 @@ API int eca_harmony_run(const float* X, int64_t n, int d, const int32_t* batch, 
     if (d < 1) FAIL("X must have at least one column");
     if (num_batches < 1) FAIL("num_batches is %d, but must be at least 1", num_batches);
     if (threads < 1) FAIL("threads is %d, but must be at least 1", threads);
+    {   // (compared as integers: the two need not be parts of one array)
+        const uintptr_t x = (uintptr_t) X, o = (uintptr_t) out, bytes = (uintptr_t) n * (uintptr_t) d * sizeof(float);
+        if (x < o + bytes && o < x + bytes) FAIL("out must not overlap X");
+    }
     const int N = (int) n, B = num_batches;
     const int K = p->num_clusters ? p->num_clusters : (int) fmax(fmin(100, nearbyint(N / 30.0)), 1);
     if (K < 1) FAIL("num_clusters is %d, but must be at least 1 (or 0: by the number of cells)", K);
@@ -155,6 +169,9 @@ API int eca_harmony_run(const float* X, int64_t n, int d, const int32_t* batch, 
     const int T = threads < N ? threads : N;
     const int by_proportion = (int) ceil(N * p->block_proportion);
     const int block_size = by_proportion > N ? N : by_proportion < 1 ? 1 : by_proportion;
+    // (the kernels count cells past a block's start in an int)
+    if ((long long) N + block_size > 2147483647)
+        FAIL("too many cells for block_proportion %g: cells plus cells per block must be below 2^31", p->block_proportion);
     const long long kmeans_sample = p->kmeans_sample < 0 ? KMEANS_SAMPLE_PER_CLUSTER * K : p->kmeans_sample;
     bool half = p->precision != 0 && eh_have_f16c();
     const size_t cells = (size_t) N * (size_t) d;

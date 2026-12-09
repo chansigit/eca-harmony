@@ -13,7 +13,7 @@ import os
 import numpy as np
 import pytest
 
-from eca_harmony import eharmonize
+from eca_harmony import eharmonize, fast
 from test_harmony import make_data
 
 LIBRARY = os.environ.get("ECA_HARMONY_CAPI") or os.path.join(
@@ -25,6 +25,13 @@ LIBRARY = os.environ.get("ECA_HARMONY_CAPI") or os.path.join(
 )
 pytestmark = pytest.mark.skipif(
     not os.path.exists(LIBRARY), reason="libeca_harmony.so is not built (build_capi.sh)"
+)
+
+# The C entry has no BLAS path: where the Python extension finds no kernels for the CPU, the two run different code. (An
+# extension built by gcc 10 asks the system's libgcc what the CPU has, and CentOS 7's knows neither FMA nor AVX-512.)
+same_kernels = pytest.mark.skipif(
+    fast.kernel_level() == 0,
+    reason="eharmonize runs the BLAS path here, which the C entry does not have",
 )
 
 PRECISION = {"float32": 0, "half": 1, "auto": 2}
@@ -132,11 +139,13 @@ def test_version_and_defaults(lib):
             ), name
 
 
+@same_kernels
 @pytest.mark.parametrize(
     "parameters",
     [
         dict(),
         dict(seed=0, max_iterations=100),
+        dict(max_iterations=2**31 - 1, kmeans_epochs=0, num_kmeans_iterations=2**31 - 1),
         dict(precision="float32", seed=-5),
         dict(precision="half", kmeans_sample=0),
         dict(kmeans_epochs=0, num_kmeans_iterations=7, kmeans_tolerance=float("inf")),
@@ -160,7 +169,7 @@ def test_same_bits_as_eharmonize(lib, parameters):
     )
     status, out, info, message = run(lib, X, codes, **parameters)
     assert status == 0, message
-    assert out.tobytes() == expected.tobytes()
+    assert info[0] >= 1 and out.tobytes() == expected.tobytes()
     assert info == [
         expected_info["iterations"],
         expected_info["converged"],
@@ -168,9 +177,12 @@ def test_same_bits_as_eharmonize(lib, parameters):
         expected_info["precision"] == "half",
     ]
     # ... whatever the number of threads
-    assert run(lib, X, codes, threads=1, **parameters)[1].tobytes() == out.tobytes()
+    status, out1, info1, message = run(lib, X, codes, threads=1, **parameters)
+    assert status == 0, message
+    assert out1.tobytes() == out.tobytes() and info1 == info
 
 
+@same_kernels
 def test_falls_back_to_float32_like_eharmonize(lib):
     X, codes = data(seed=3)
     X = X * 2000  # magnitudes beyond HALF_LIMIT
@@ -201,6 +213,16 @@ def test_refuses_bad_input(lib):
     bad[5, 3] = np.nan
     status, _, _, message = run(lib, bad, codes)
     assert status != 0 and "NaN" in message
+    # out anywhere in X
+    p = Params()
+    lib.eca_harmony_defaults(ctypes.byref(p))
+    info, message = np.zeros(4, np.int32), ctypes.create_string_buffer(256)
+    for out in (X, X[len(X) - 1 :]):
+        status = lib.eca_harmony_run(
+            X.ctypes.data, len(X), X.shape[1], codes.ctypes.data, 3, ctypes.byref(p), 2,
+            out.ctypes.data, info.ctypes.data, message, len(message),
+        )  # fmt: skip
+        assert status != 0 and b"overlap" in message.value
     bad = X.copy()
     bad[7] = 0
     status, _, _, message = run(lib, bad, codes)

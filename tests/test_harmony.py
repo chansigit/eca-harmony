@@ -654,3 +654,22 @@ def test_all_cpus_by_default_under_omp_proc_bind():
     run = subprocess.run([sys.executable, '-c', code], env=subprocess_env(OMP_PROC_BIND='close'),
                          capture_output=True, text=True, timeout=300)
     assert run.returncode == 0 and run.stdout.strip() == 'True', run.stderr[-500:]
+
+
+def test_verbose_error_stops_the_run(monkeypatch):
+    # an exception where the objective is printed (a KeyboardInterrupt, a
+    # closed pipe) stops the iterations and is raised by the call
+    import sys
+
+    class Broken:
+        def write(self, text):
+            if 'objective' in text:
+                raise RuntimeError('stop here')
+
+        def flush(self):
+            pass
+
+    PCs, batch, _ = make_data()
+    monkeypatch.setattr(sys, 'stdout', Broken())
+    with pytest.raises(RuntimeError, match='stop here'):
+        eharmonize(PCs, batch, num_threads=2, verbose=True)

@@ -5,10 +5,10 @@
 # built by the same compiler for the same -march give the same bits; capi.cpp without -ffast-math and without -march
 # (see there). ECA_HARMONY_MARCH as for setup.py, except that the default is -march=x86-64-v3, as for the wheels: the
 # library is meant to be copied to other machines, and eca_harmony_init() only checks for what x86-64-v3 code needs.
-# Needs OpenMP's runtime (libgomp) where it is loaded, and nothing of Python.
+# ECA_HARMONY_FUSED_SUMS as for setup.py too. Needs OpenMP's runtime (libgomp) where it is loaded, and nothing of Python.
 set -euo pipefail
+out="$(realpath -m "${1:-$(dirname "$0")/build/capi}")"
 cd "$(dirname "$0")"
-out="${1:-build/capi}"
 march="${ECA_HARMONY_MARCH--march=x86-64-v3}"
 cxx="${CXX:-g++}"
 
@@ -27,7 +27,7 @@ mkdir -p "$out"
 common="-std=c++17 -g0 -fPIC -fopenmp -fvisibility=hidden -fvisibility-inlines-hidden -fno-exceptions -fno-rtti -DNDEBUG -Wall"
 # (-fno-strict-overflow -O3: what Python's own build configuration puts before setup.py's flags)
 $cxx $common -fno-strict-overflow -O3 -Ofast -funroll-loops -Wno-maybe-uninitialized $march -mprefer-vector-width=512 \
-  -c eca_harmony/core.cpp -o "$out/core.o"
+  ${ECA_HARMONY_FUSED_SUMS:+-DECA_HARMONY_FUSED_SUMS} -c eca_harmony/core.cpp -o "$out/core.o"
 $cxx $common -O2 -DECA_HARMONY_VERSION="\"$version\"" -c eca_harmony/capi.cpp -o "$out/capi.o"
 # linked as C: the library must not need libstdc++; --exclude-libs: with -ffast-math a newer glibc's vector-math
 # wrappers (libmvec_nonshared.a) are linked in, and would otherwise be exported next to eca_harmony_*

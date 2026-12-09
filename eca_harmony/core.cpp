@@ -25,6 +25,10 @@
 // it, or fuse each product into the addition (FMA), and whether it does depends on its version, on what CPU it tunes
 // for and on the code around the loop; a value that goes through memory is rounded there, and a sum of such values
 // is taken in the order written. (They are the short sums over a centroid's PCs or over the blocks, not the hot loops.)
+// Up to 0.2.7 a centroid's sum of squares was left to the compiler, and the two sets of wheels came out differently:
+// gcc 14 with its generic tuning rounded each square before adding it, gcc 10 tuned for Haswell fused it into the
+// addition. A build that defines ECA_HARMONY_FUSED_SUMS does the latter (the wheels for glibc 2.17 do, to keep
+// their results), any other build the former.
 #include "core.h"
 
 #include <cmath>
@@ -222,11 +226,16 @@ static inline float inv_norm(float q) {
 }
 
 static inline float sum_squares(const float* x, int n) {
-    // each square rounded, then added, in the order of the elements (see the top of this file)
-    volatile float sum = 0, square;
+    // in the order of the elements; each square rounded and then added, or fused into the addition (see the top of
+    // this file)
+    volatile float sum = 0;
     for (int j = 0; j < n; j++) {
-        square = x[j] * x[j];
+#ifdef ECA_HARMONY_FUSED_SUMS
+        sum = __builtin_fmaf(x[j], x[j], sum);
+#else
+        volatile float square = x[j] * x[j];
         sum = sum + square;
+#endif
     }
     return sum;
 }
@@ -408,7 +417,7 @@ int eh_kmeans(int kl, const float* X, int M, int d, float* Y, int K, int max_ite
     int* pick = arrays.zeros<int>(K);
     if (!arrays.ok) return -1;
     random_rows(X, M, d, Y, K, pick, &state);
-    for (int iteration = 1; iteration < max_iter + 1; iteration++) {
+    for (int iteration = 1; iteration <= max_iter; iteration++) {
         it = iteration;
         for (int k = 0; k < K; k++) {
             float v = 0;
@@ -681,7 +690,7 @@ int eh_emeans(int kl, const float* X, int M, int d, float* Y, int K, double num_
 int eh_run(int kl, const char* base, ptrdiff_t step, int dbl, const float* P, const uint16_t* Ph, float* Z,
            uint16_t* Zh, int h16, const int* order, const int* lab, float* Y, float* out, int N, int d, int K, int B,
            int bs, int max_iter, int n_clust, float tol, float theta, float tau, float alpha, float sigma,
-           int first_blocks, int num_threads, void (*report)(int iteration, double objective), double* tm,
+           int first_blocks, int num_threads, int (*report)(int iteration, double objective), double* tm,
            int* iterations, int* converged) {
     // with `h16` the PCs and the normalised PCs live in Ph / Zh as float16 and
     // are converted a chunk at a time, in cache; the arithmetic is float32
@@ -780,7 +789,7 @@ int eh_run(int kl, const char* base, ptrdiff_t step, int dbl, const float* P, co
 
     // iteration 0: initial soft assignments from the k-means centroids (no
     // diversity penalty, Y fixed); then the Harmony iterations
-    for (int iteration = 0; iteration < max_iter + 1; iteration++) {
+    for (int iteration = 0; iteration <= max_iter; iteration++) {
         it = iteration;
         const int npass = it == 0 ? 1 : n_clust;
         const int nq = it == 0 ? imax(1, imin(first_blocks, nblk)) : nblk;
@@ -1111,7 +1120,10 @@ int eh_run(int kl, const char* base, ptrdiff_t step, int dbl, const float* P, co
             // because the last pass has to know whether it writes the result:
             // the objective after this pass against the one at the end of the
             // previous iteration.
-            if (report) report(it, obj);
+            if (report && report(it, obj)) {
+                nonfinite = 2;   // (asked to stop; left like a numerical failure, with its own status)
+                break;
+            }
             conv = (prev - obj) < (tol * std::abs(prev));
             final = conv || it == max_iter;
             // ---- the ridge fit, from this pass's sums: W[b] = R_b^T P_b ...
