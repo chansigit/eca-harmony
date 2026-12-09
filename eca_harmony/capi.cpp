@@ -11,6 +11,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__x86_64__)
+#include <cpuid.h>
+#endif
 
 #include "core.h"
 
@@ -29,8 +32,9 @@ API const char* eca_harmony_version(void) { return ECA_HARMONY_VERSION; }
 
 API const char* eca_harmony_init(void) {
 #if defined(__x86_64__) && defined(__linux__)
+    unsigned a, b, c, d;       // (F16C from CPUID itself: gcc 10's __builtin_cpu_supports does not know the name)
     __builtin_cpu_init();
-    if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c"))
+    if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __get_cpuid(1, &a, &b, &c, &d) && (c & bit_F16C))
         return NULL;
 #endif
     return "eca-harmony's C entry needs Linux on an x86-64 CPU with AVX2, FMA and F16C";

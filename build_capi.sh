@@ -29,7 +29,8 @@ common="-std=c++17 -g0 -fPIC -fopenmp -fvisibility=hidden -fvisibility-inlines-h
 $cxx $common -fno-strict-overflow -O3 -Ofast -funroll-loops -Wno-maybe-uninitialized $march -mprefer-vector-width=512 \
   -c eca_harmony/core.cpp -o "$out/core.o"
 $cxx $common -O2 -DECA_HARMONY_VERSION="\"$version\"" -c eca_harmony/capi.cpp -o "$out/capi.o"
-# linked as C: the library must not need libstdc++
-${CC:-gcc} -shared -fopenmp -Wl,--no-undefined -o "$out/libeca_harmony.so" "$out/core.o" "$out/capi.o" -lm
+# linked as C: the library must not need libstdc++; --exclude-libs: with -ffast-math a newer glibc's vector-math
+# wrappers (libmvec_nonshared.a) are linked in, and would otherwise be exported next to eca_harmony_*
+${CC:-gcc} -shared -fopenmp -Wl,--no-undefined -Wl,--exclude-libs,ALL -o "$out/libeca_harmony.so" "$out/core.o" "$out/capi.o" -lm
 cp eca_harmony/eca_harmony.h "$out/"
 echo "$out/libeca_harmony.so: eca-harmony $version"
